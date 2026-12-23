@@ -1,0 +1,12 @@
+Manifest-Version: 1.0
+Bundle-ClassPath: json_simple-1.1.jar
+Bundle-Description: A simple Java toolkit for JSON
+Bundle-License: http://www.apache.org/licenses/LICENSE-2.0.txt
+Bundle-Localization: plugin
+Bundle-ManifestVersion: 2
+Bundle-Name: %pluginName
+Bundle-SymbolicName: com.tibco.tpcl.org.json.simple
+Bundle-Vendor: %providerName
+Bundle-Version: 1.1.0.001
+Export-Package: org.json.simple;uses:="org.json.simple.parser";version="
+ 1.1.0",org.json.simple.parser;uses:="org.json.simple";version="1.1.0"

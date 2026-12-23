@@ -1,0 +1,15 @@
+Manifest-Version: 1.0
+Bundle-ClassPath: jakarta.jms-api-2.0.3.jar
+Bundle-Description: Jakarta Messaging 2.0 Specification
+Bundle-DocURL: https://www.eclipse.org
+Bundle-License: https://projects.eclipse.org/license/epl-2.0, https://projects.eclipse.org/license/secondary-gpl-2.0-cp
+Bundle-Localization: plugin
+Bundle-ManifestVersion: 2
+Bundle-Name: %pluginName
+Bundle-RequiredExecutionEnvironment: JavaSE-1.8
+Bundle-SymbolicName: com.tibco.tpcl.javax.jms
+Bundle-Vendor: %providerName
+Bundle-Version: 2.0.3.001
+Import-Package: javax.jms;version="2.0.3",javax.transaction.xa;version
+ ="[1.0.1,2.0.0)"
+Export-Package: javax.jms;version="2.0.3";uses:="javax.transaction.xa"

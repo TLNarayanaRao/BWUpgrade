@@ -1,0 +1,11 @@
+Manifest-Version: 1.0
+Bundle-ClassPath: bctls-fips-1.0.17.jar
+Bundle-Description: Bouncy Castle FIPS TLS API
+Bundle-License: https://www.bouncycastle.org/license.html
+Bundle-Localization: plugin
+Bundle-ManifestVersion: 2
+Bundle-Name: %pluginName
+Bundle-SymbolicName: com.tibco.tpcl.org.bouncycastle.bcfips.tls
+Bundle-Vendor: %providerName
+Bundle-Version: 1.0.17.001
+Export-Package: org.bouncycastle.bcfips.tls;version="1.0.17"

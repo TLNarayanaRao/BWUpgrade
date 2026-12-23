@@ -1,0 +1,14 @@
+Manifest-Version: 1.0
+Bundle-ManifestVersion: 2
+Bundle-Name: %pluginName
+Bundle-SymbolicName: com.tibco.jms.jmsclient.ufo
+Bundle-Version: 10.3.0.007
+Bundle-Vendor: %providerName
+Bundle-Localization: plugin
+Bundle-ClassPath: tibjmsufo.jar
+Export-Package: com.tibco.tibems.ufo;version="10.3.0";uses:="javax.jms"
+Import-Package: com.tibco.tibjms;version="[10.3.0,11.0.0)",
+ com.tibco.tibjms.naming;version="[10.3.0,11.0.0)",
+ com.tibco.tibjms.naming.tibjmsnaming;version="[10.3.0,11.0.0)",
+ javax.jms;version="[2.0.0,2.1.0)"
+Bundle-RequiredExecutionEnvironment: JavaSE-1.8

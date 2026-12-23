@@ -1,0 +1,13 @@
+<?xml  version="1.0"?>
+<!DOCTYPE properties SYSTEM "http://java.sun.com/dtd/properties.dtd">
+<properties>
+<comment>---Universal Installer Silent Installation Properties---</comment>
+
+<!--accept the license agreement-->
+
+<entry key="uninstallProductID">BW</entry>
+<entry key="uninstallAllProducts">true</entry>
+<entry key="uninstallProductVersion">6.6.0</entry>
+<entry key="uninstallTIBCOHome">/opt/tibco/esb/</entry>
+</properties>
+
