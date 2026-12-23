@@ -1,0 +1,33 @@
+environment,domain,appspace,application,version,ear,team,appnode
+DEV,Retail-DEV,MerchSpace,merch.assortment,1.0,merch.assortment_1.0.0.ear,Merch,
+DEV,Retail-DEV,MerchSpace,merch.vendor-portal,1.0,merch.vendor-portal_1.0.0.ear,Merch,
+DEV,Retail-DEV,CustomerSpace,customer.returns,1.0,customer.returns_1.0.0.ear,Customer,
+DEV,Retail-DEV,CustomerSpace,customer.gift-cards,1.0,customer.gift-cards_1.0.0.ear,Customer,
+DEV,Retail-DEV,SupplychainSpace,supply.replenishment,1.0,supply.replenishment_1.0.0.ear,Supply chain,
+DEV,Retail-DEV,SupplychainSpace,supply.carrier-tracking,1.0,supply.carrier-tracking_1.0.0.ear,Supply chain,
+DEV,Retail-DEV,FinanceSpace,finance.invoices,1.0,finance.invoices_1.0.0.ear,Finance,FinanceSpace-node1
+DEV,Retail-DEV,FinanceSpace,finance.payments,1.0,finance.payments_1.0.0.ear,Finance,FinanceSpace-node1
+QA,Retail-QA,MerchSpace,merch.assortment,1.0,merch.assortment_1.0.0.ear,Merch,
+QA,Retail-QA,MerchSpace,merch.vendor-portal,1.0,merch.vendor-portal_1.0.0.ear,Merch,
+QA,Retail-QA,CustomerSpace,customer.returns,1.0,customer.returns_1.0.0.ear,Customer,
+QA,Retail-QA,CustomerSpace,customer.gift-cards,1.0,customer.gift-cards_1.0.0.ear,Customer,
+QA,Retail-QA,SupplychainSpace,supply.replenishment,1.0,supply.replenishment_1.0.0.ear,Supply chain,
+QA,Retail-QA,SupplychainSpace,supply.carrier-tracking,1.0,supply.carrier-tracking_1.0.0.ear,Supply chain,
+QA,Retail-QA,FinanceSpace,finance.invoices,1.0,finance.invoices_1.0.0.ear,Finance,FinanceSpace-node1
+QA,Retail-QA,FinanceSpace,finance.payments,1.0,finance.payments_1.0.0.ear,Finance,FinanceSpace-node1
+Pre-prod,Retail-PREPROD,MerchSpace,merch.assortment,1.0,merch.assortment_1.0.0.ear,Merch,
+Pre-prod,Retail-PREPROD,MerchSpace,merch.vendor-portal,1.0,merch.vendor-portal_1.0.0.ear,Merch,
+Pre-prod,Retail-PREPROD,CustomerSpace,customer.returns,1.0,customer.returns_1.0.0.ear,Customer,
+Pre-prod,Retail-PREPROD,CustomerSpace,customer.gift-cards,1.0,customer.gift-cards_1.0.0.ear,Customer,
+Pre-prod,Retail-PREPROD,SupplychainSpace,supply.replenishment,1.0,supply.replenishment_1.0.0.ear,Supply chain,
+Pre-prod,Retail-PREPROD,SupplychainSpace,supply.carrier-tracking,1.0,supply.carrier-tracking_1.0.0.ear,Supply chain,
+Pre-prod,Retail-PREPROD,FinanceSpace,finance.invoices,1.0,finance.invoices_1.0.0.ear,Finance,FinanceSpace-node1
+Pre-prod,Retail-PREPROD,FinanceSpace,finance.payments,1.0,finance.payments_1.0.0.ear,Finance,FinanceSpace-node1
+Prod,Retail-PROD,MerchSpace,merch.assortment,1.0,merch.assortment_1.0.0.ear,Merch,
+Prod,Retail-PROD,MerchSpace,merch.vendor-portal,1.0,merch.vendor-portal_1.0.0.ear,Merch,
+Prod,Retail-PROD,CustomerSpace,customer.returns,1.0,customer.returns_1.0.0.ear,Customer,
+Prod,Retail-PROD,CustomerSpace,customer.gift-cards,1.0,customer.gift-cards_1.0.0.ear,Customer,
+Prod,Retail-PROD,SupplychainSpace,supply.replenishment,1.0,supply.replenishment_1.0.0.ear,Supply chain,
+Prod,Retail-PROD,SupplychainSpace,supply.carrier-tracking,1.0,supply.carrier-tracking_1.0.0.ear,Supply chain,
+Prod,Retail-PROD,FinanceSpace,finance.invoices,1.0,finance.invoices_1.0.0.ear,Finance,FinanceSpace-node1
+Prod,Retail-PROD,FinanceSpace,finance.payments,1.0,finance.payments_1.0.0.ear,Finance,FinanceSpace-node1
