@@ -6,14 +6,32 @@ from datetime import datetime, timedelta, timezone
 from itertools import groupby
 
 from . import server_upgrade
-from .commands import Side, app_state, copy_file, mask, parse_csv
+from .commands import Side, app_state, copy_file, parse_csv, pick
+from .console import source_of
 from .plan import Blocked, Step, StepError
+from .ssh import job_state
 from .store import now
 
 ENVS = ["DEV", "QA", "Pre-prod", "Prod"]
 PREVIEW_ONLY = ("6.13.",)          # TIBCO licenses these for non-production use only
 MISSED_AFTER = timedelta(minutes=30)
 ACTIVE = ("queued", "running")
+
+
+def by_hand_ok(step):
+    """A person may finish a failed installation on the server. Every other step checks its own work."""
+    return step["status"] == "failed" and step["key"].split(":")[-1].startswith(("install", "plugin"))
+
+
+def how_it_resumes(key):
+    """What a step does about its last, unfinished try."""
+    word = key.split(":")[-1]
+    if word.startswith(("install", "plugin")):
+        return ("The tool first looks whether the installer still runs or has finished on the server. If so, it follows that one. "
+                "If not, it runs the installer again.")
+    return {"backup": "The unfinished backup is set aside, and a new one is made.",
+            "structure": "If the domain was half built, that empty part is removed from the new servers and built again."
+            }.get(word, "This step runs again from its beginning.")
 
 
 class Ctx:
@@ -23,17 +41,48 @@ class Ctx:
         self.engine, self.run_rec, self.rec, self.vars = engine, run, rec, run["vars"]
 
     def note(self, text):
-        self.rec["log"].append({"note": mask(text)})
+        self.rec["log"].append({"note": self.engine.runner.clean(text)})
+        self.engine.runner.note(text)
         self.engine.store.put("runs", self.run_rec)
 
     def run(self, cmd, stdin=None, check=True):
-        res = self.engine.runner.run(cmd, stdin)
-        out = "(content not stored)" if cmd.kind == "read" else mask(res.out)[-4000:]
-        self.rec["log"].append({**cmd.view(), "code": res.code, "out": out, "err": mask(res.err)[-4000:]})
+        line, seen = {**cmd.view(), "code": None, "out": "", "err": ""}, [0.0]
+        if cmd.kind not in ("install", "plugin"):         # an installer is never started twice, whichever run asks for it
+            cmd.token = self.vars.get("job") or self.run_rec["id"]      # stays the same when another run continues this one
+
+        def progress(text):
+            line["out"] = self.engine.runner.clean(text)[-4000:]
+            if time.monotonic() - seen[0] > 2:
+                seen[0] = time.monotonic()
+                self.engine.store.put("runs", self.run_rec)
+
+        if cmd.long:
+            self.rec["log"].append(line)
+            self.engine.store.put("runs", self.run_rec)
+        with self.engine.runner.doing(asks=not check):       # here, "no" is an answer and not a failure
+            res = self.engine.runner.run(cmd, stdin, **({"progress": progress} if cmd.long else {}))
+        out = "(content not stored)" if cmd.kind.startswith("read") else self.engine.runner.clean(res.out)[-4000:]
+        line.update(code=res.code, out=out, err=self.engine.runner.clean(res.err)[-4000:])
+        if not cmd.long:
+            self.rec["log"].append(line)
         self.engine.store.put("runs", self.run_rec)
         if check and not res.ok:
-            raise StepError(mask((res.err or res.out).strip()[-600:]) or f"The command ended with code {res.code}.")
+            raise StepError(self.engine.runner.clean((res.err or res.out).strip()[-600:]) or f"The command ended with code {res.code}.")
         return res
+
+    def waiting(self, cmd):
+        """Did an earlier try start this long command, and does it still run, or did it finish since? Then run() only follows it."""
+        if cmd.kind not in ("install", "plugin"):
+            cmd.token = self.vars.get("job") or self.run_rec["id"]
+        state = self.run(job_state(cmd)).out.strip()
+        if state in ("running", "done"):
+            self.note("This command was started before and " + ("still runs" if state == "running" else "has finished since")
+                      + f" on {cmd.host}. It is not started a second time.")
+        return state in ("running", "done")
+
+    def by_hand(self):
+        """The name of the person who finished this installation on the server, or None."""
+        return self.vars.get("by hand", {}).get(self.rec["key"])
 
     def wait(self, cmd, good, what):
         """Repeat a read-only command until good(output), or give up."""
@@ -45,14 +94,14 @@ class Ctx:
                 return res
             if time.monotonic() >= end:
                 raise StepError(f"{what} This was not confirmed within {self.engine.wait_seconds} seconds."
-                                + (f" Last answer: {mask(res.err.strip()[-300:])}" if res.err.strip() else ""))
+                                + (f" Last answer: {self.engine.runner.clean(res.err.strip()[-300:])}" if res.err.strip() else ""))
             self.rec["log"].pop()
             time.sleep(self.engine.poll_seconds)
 
 
 class Engine:
-    def __init__(self, store, runner, wait_seconds=300, poll_seconds=5):
-        self.store, self.runner = store, runner
+    def __init__(self, store, runner, vault, wait_seconds=300, poll_seconds=5):
+        self.store, self.runner, self.vault = store, runner, vault
         self.wait_seconds, self.poll_seconds = wait_seconds, poll_seconds
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.gate = threading.RLock()
@@ -106,6 +155,20 @@ class Engine:
             self.store.set_settings(signed_off=signed)
             self.store.log(who, f"Signed off {env}")
 
+    def reopen(self, env, who):
+        """Take back a sign-off, for example to add a server that was forgotten."""
+        with self.gate:
+            signed = self.store.settings()["signed_off"]
+            later = [e for e in ENVS[ENVS.index(env) + 1:] if e in signed
+                     or any(x["env"] == e and x["status"] != "not started" for x in self.store.all("servers"))]
+            if env not in signed:
+                raise Blocked(f"{env} is not signed off.")
+            if later:
+                raise Blocked(f"Work has begun in {later[0]}, so the sign-off of {env} stays.")
+            del signed[env]
+            self.store.set_settings(signed_off=signed)
+            self.store.log(who, f"Took back the sign-off of {env}")
+
     def wave_warnings(self, wave):
         """Things a person should know before a set of apps moves."""
         out = []
@@ -118,18 +181,28 @@ class Engine:
                     out.append(f"{a['name']} has not moved in {before} yet.")
         return out
 
+    def test_warnings(self, wave):
+        """Set by the Testing part. What its records say about these apps in the environment before."""
+        return []
+
+    def all_warnings(self, wave):
+        try:
+            return self.wave_warnings(wave) + self.test_warnings(wave)
+        except Blocked:           # the test records are in a database that does not answer. That never holds up a move.
+            return self.wave_warnings(wave)
+
     # -------------------------------------------------------------- starting
     def _busy(self, env):
         return [r for r in self.store.all("runs") if r["status"] in ACTIVE and r["env"] == env]
 
-    def start(self, kind, target_id, who, confirm="", early=False, accept_warnings=False, resume=None):
+    def start(self, kind, target_id, who, confirm="", early=False, accept_warnings=False, resume=None, by_hand=()):
         with self.gate:
             t = self.target(kind, target_id)
             if not t:
                 raise Blocked("That item no longer exists.")
             env = t["env"]
-            if kind != "rollback" and (reason := self.open_reason(env)):
-                raise Blocked(reason)     # moving back is always allowed
+            if kind not in ("rollback", "check") and (reason := self.open_reason(env)):
+                raise Blocked(reason)     # moving back is always allowed, and a check only reads
             if env == "Prod" and confirm != "Prod":
                 raise Blocked("Type Prod to confirm work on production.")
             busy = self._busy(env)
@@ -139,27 +212,94 @@ class Engine:
                 raise Blocked(f"Other work is still running in {env}. Wait for it to finish.")
             self._check_target(kind, t, early, accept_warnings)
             if resume:
-                run = self.store.get("runs", resume)
-                newest = [r for r in self.store.all("runs") if r["target_id"] == target_id][-1]
-                if not run or run["target_id"] != target_id or run["status"] not in ("failed", "interrupted") \
-                        or newest["id"] != resume or kind not in ("upgrade", "prepare"):
-                    raise Blocked("Only the latest failed upgrade or preparation can be continued.")
-                for s in run["steps"]:
-                    if s["status"] != "done":
-                        s.update(status="pending", error=None, log=[], started=None, ended=None)
-                run.update(status="queued", ended=None)
+                before = self.stopped_run(resume)
+                if (before["kind"], before["target_id"]) != (kind, target_id):
+                    raise Blocked("This is not the run that stopped.")
+                stop = {"at": before["ended"], "status": before["status"], "resumed": now(), "by": who, "error": before.get("error"),
+                        "steps": [{k: s[k] for k in ("label", "error", "ended")} for s in before["steps"] if s["status"] == "failed"]}
+                can = {s["key"] for s in before["steps"] if by_hand_ok(s)}
+                run = self._continue(before, kind, t, who)
+                if by_hand and (run.get("id") != resume or not set(by_hand) <= can):
+                    raise Blocked("Only an installation that failed can be marked as finished by hand, and only while the list of "
+                                  "servers and files is unchanged.")
+                run["vars"]["by hand"] = {k: who for k in by_hand}
+                run["stops"] = [*run.get("stops", []), stop]
             else:
                 steps = [s.record() for s in self.build(kind, t)]
                 run = {"kind": kind, "target_id": target_id, "env": env, "title": self.title(kind, t),
                        "status": "queued", "by": who, "created": now(), "ended": None, "steps": steps, "vars": {}}
+                last = next((r for r in reversed(self.store.all("runs")) if r["target_id"] == target_id and r["kind"] == kind), None)
+                if last and last["status"] in ("failed", "interrupted"):     # what it left half built is still known
+                    run["vars"] = {k: v for k, v in last["vars"].items() if k.startswith("building:")}
             self.store.put("runs", run)
             self._mark(run, "running")
             self.store.log(who, ("Resumed: " if resume else "Started: ") + run["title"])
         self.pool.submit(self._execute, run["id"])
         return run
 
+    def _continue(self, run, kind, t, who):
+        """The same run again, from the step that failed. If the list of servers, files or apps was changed
+        since, a new run takes its place and keeps what is done."""
+        steps = [s.record() for s in self.build(kind, t, run)]
+        if [s["key"] for s in steps] == [s["key"] for s in run["steps"]]:
+            for s in run["steps"]:
+                if s["status"] != "done":
+                    s.update(status="pending", error=None, log=[], started=None, ended=None)
+            run["vars"].setdefault("job", run["id"])
+            run.update(status="queued", ended=None, error=None)
+            return run
+        done = {(s["key"], s["label"]): s for s in run["steps"] if s["status"] == "done"}
+        steps = [done.get((s["key"], s["label"]), s) for s in (x.record() for x in self.build(kind, t))]
+        run["vars"].setdefault("job", run["id"])
+        return {**{k: run[k] for k in ("kind", "target_id", "env", "title", "vars")}, "stops": run.get("stops", []), "status": "queued", "by": who,
+                "created": now(), "ended": None, "steps": steps}
+
+    def stopped_run(self, id_):
+        """The run, if it is one that can be resumed."""
+        run = self.store.get("runs", id_)
+        newest = run and [r for r in self.store.all("runs") if r["target_id"] == run["target_id"] and r["kind"] != "check"][-1]
+        if not run or newest["id"] != id_ or run["status"] not in ("failed", "interrupted") or run["kind"] not in ("upgrade", "prepare"):
+            raise Blocked("Only the latest upgrade or preparation that failed can be resumed.")
+        return run
+
+    def resume_plan(self, id_):
+        """What a resume would keep and do, for each server, domain or app. Changes nothing."""
+        run = self.stopped_run(id_)
+        t = self.target(run["kind"], run["target_id"])
+        if not t:
+            raise Blocked("That item no longer exists.")
+        was = {s["key"]: s for s in run["steps"]}
+        broken = {k: (s["error"], by_hand_ok(s)) for k, s in was.items() if s["status"] == "failed"}
+        fresh = self._continue(run, run["kind"], t, "")
+        lanes = {}
+        for s in fresh["steps"]:
+            lane = lanes.setdefault(s["item"] or s["app_id"] or "", {"id": s["item"] or s["app_id"] or "", "name": s["label"].split(": ")[0],
+                                                                      "kept": 0, "left": 0, "next": None})
+            if s["status"] == "done":
+                lane["kept"] += 1
+                continue
+            lane["left"] += 1
+            if not lane["next"]:
+                error, hand = broken.get(s["key"], (None, False))
+                lane["next"] = {"key": s["key"], "label": s["label"], "phase": s["phase"], "error": error,
+                                "by_hand": hand and fresh.get("id") == id_, "how": how_it_resumes(s["key"]) if error else ""}
+        if "" in lanes:
+            lanes[""]["name"] = "Oracle user"
+        return {"id": id_, "kind": run["kind"], "env": run["env"], "title": run["title"], "target_id": run["target_id"],
+                "kept": sum(x["kept"] for x in lanes.values()), "changed": fresh.get("id") != id_, "lanes": list(lanes.values()),
+                "steps": [{k: s[k] for k in ("key", "label", "phase", "preview")} for s in fresh["steps"] if s["status"] != "done"]}
+
+    def redo(self, env, which):
+        """Something that a stopped upgrade already used was changed. Do those steps again when it continues."""
+        runs = [r for r in self.store.all("runs") if r["kind"] == "upgrade" and r["env"] == env]
+        if runs and runs[-1]["status"] in ("failed", "interrupted"):
+            for s in runs[-1]["steps"]:
+                if s["status"] == "done" and which(s):
+                    s.update(status="pending", error=None, log=[], started=None, ended=None)
+            self.store.put("runs", runs[-1])
+
     def _check_target(self, kind, t, early, accept):
-        if kind == "upgrade":
+        if kind in ("upgrade", "check"):
             server_upgrade.check(self, t["env"])
         if kind in ("prepare", "cutover"):
             if not self.env_ready(t["env"]):
@@ -179,21 +319,21 @@ class Engine:
                 raise Blocked("Prepare every app before you move them.")
             if not early and datetime.fromisoformat(t["planned_at"]) > datetime.now(timezone.utc):
                 raise Blocked("The planned time has not come yet. Confirm that you want to start early.")
-            warnings = self.wave_warnings(t)
+            warnings = self.all_warnings(t)
             if warnings and not accept:
                 raise Blocked("Confirm these first: " + " ".join(warnings))
         if kind == "rollback" and not any(a["state"] in ("moved", "attention") for a in self._wave_apps(t)):
             raise Blocked("No app in this move is on the new servers.")
 
     def title(self, kind, t):
-        if kind == "upgrade":
-            return f"Upgrade the {t['env']} servers"
+        if kind in ("upgrade", "check"):
+            return f"{'Upgrade' if kind == 'upgrade' else 'Check'} the {t['env']} servers"
         return {"prepare": "Prepare {name}", "cutover": "Move {name}", "rollback": "Move back {name}"
                 }[kind].format(**t) + f" ({t['env']})"
 
     def target(self, kind, id_):
         """What a run works on: a whole environment for a server upgrade, else one planned move."""
-        if kind == "upgrade":
+        if kind in ("upgrade", "check"):
             return {"id": id_, "env": id_, "name": id_} if id_ in ENVS else None
         return self.store.get("waves", id_)
 
@@ -206,6 +346,8 @@ class Engine:
 
     def _mark(self, run, status):
         kind, id_ = run["kind"], run["target_id"]
+        if kind == "check":
+            return
         if kind == "upgrade":
             server_upgrade.settle(self.store, run)
         elif self.store.get("waves", id_):
@@ -231,7 +373,7 @@ class Engine:
                     break
             run.update(status="failed" if error else "done", ended=now())
         except Exception as e:  # a bug must never leave a run looking active
-            run.update(status="failed", ended=now(), error=f"{type(e).__name__}: {mask(str(e))}")
+            run.update(status="failed", ended=now(), error=f"{type(e).__name__}: {self.runner.clean(str(e))}")
             for a in self._apps_of(run):
                 if a["state"] == "moving":
                     self.store.patch("apps", a["id"], state="attention", note="The move stopped unexpectedly.")
@@ -240,7 +382,7 @@ class Engine:
         self.store.log("tool", f"{'Finished' if run['status'] == 'done' else 'Failed'}: {run['title']}")
 
     def _stage(self, run, pairs):
-        """Run one stage. Servers go side by side, four at a time. Everything else goes in order."""
+        """Run one stage. All its servers go at the same time. Everything else goes in order."""
         lanes = {}
         for step, rec in pairs:
             lanes.setdefault(step.lane, []).append((step, rec))
@@ -253,22 +395,31 @@ class Engine:
                 if error:
                     if run["kind"] == "cutover":
                         self._auto_back(run, step)
+                    elif run["kind"] == "rollback" and self.store.get("apps", step.app_id)["state"] == "moving":
+                        self.store.patch("apps", step.app_id, state="attention",
+                                         note="Moving back stopped part way, so the app may be down. Check both servers now.")
                     return error
             return None
 
         if len(lanes) == 1:
             return lane(pairs)
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
             return next((x for x in list(pool.map(lane, lanes.values())) if x), None)
 
     def _do(self, run, step, rec):
         rec.update(status="running", started=now())
         self.store.put("runs", run)
         try:
-            step.fn(Ctx(self, run, rec))
-            rec["status"] = "done"
-        except Exception as e:
-            rec.update(status="failed", error=str(e) if isinstance(e, StepError) else f"{type(e).__name__}: {e}")
+            with self.runner.doing(env=run["env"], run_id=run["id"], title=run["title"], by=run["by"], step=rec["label"],
+                                   phase=rec["phase"], **source_of(step.fn)), self.runner.step(rec["label"]) as shown:
+                try:
+                    step.fn(Ctx(self, run, rec))
+                    rec["status"] = "done"
+                except Exception as e:
+                    rec.update(status="failed", error=self.runner.clean(str(e) if isinstance(e, StepError) else f"{type(e).__name__}: {e}"))
+                    shown["error"] = rec["error"]
+        except Exception as e:                   # the console itself must not leave a step looking active
+            rec.update(status="failed", error=f"{type(e).__name__}: {e}")
         rec["ended"] = now()
         self.store.put("runs", run)
         if run["kind"] == "upgrade":
@@ -314,6 +465,9 @@ class Engine:
     def plan_upgrade(self, t, run):
         return server_upgrade.plan(self, t["env"], run)
 
+    def plan_check(self, t, run):
+        return server_upgrade.readiness(self, t["env"])
+
     def undo_domain(self, id_, who, confirm=""):
         """Remove a domain from the new servers. Refused once any app is there."""
         with self.gate:
@@ -326,13 +480,22 @@ class Engine:
                 raise Blocked(f"Other work is still running in {d['env']}.")
             if d["env"] in self.store.settings()["signed_off"]:
                 raise Blocked(f"{d['env']} is signed off, so its domains can no longer be removed here.")
-            _, new = self.sides(d)
-            res = self.runner.run(new.show("apps", d["name"]))
-            if res.ok and parse_csv(res.out):
+            if any(a["domain_id"] == id_ and a["state"] != "on old" for a in self.store.all("apps")):
                 raise Blocked("Apps are already deployed in this domain on the new servers.")
-            res = self.runner.run(new.delete_domain(d["name"]))
-            if not res.ok:
-                raise Blocked("The domain could not be removed: " + mask(res.err.strip()[-300:]))
+            _, new = self.sides(d)
+            there = self.runner.run(new.show("domains"))
+            if not there.ok:
+                raise Blocked("The new server did not answer, so nothing was removed: " + self.runner.clean(there.err.strip()[-300:]))
+            if d["name"] in [pick(r, "name", "domain", "domainname") for r in parse_csv(there.out)]:
+                res = self.runner.run(new.show("apps", d["name"]))
+                if not res.ok:
+                    raise Blocked("The apps in this domain could not be read, so it was not removed: " + self.runner.clean(res.err.strip()[-300:]))
+                if parse_csv(res.out):
+                    raise Blocked("Apps are already deployed in this domain on the new servers.")
+                res = self.runner.run(new.delete_domain(d["name"]))
+                if not res.ok:
+                    raise Blocked("The domain could not be removed: " + self.runner.clean(res.err.strip()[-300:]))
+            self.redo(d["env"], lambda s: s["item"] == id_ and s["phase"] == server_upgrade.IMPORT)
             self.store.patch("domains", id_, status="not started")
             self.store.log(who, f"Removed domain {d['name']} from the new {d['env']} servers")
 
@@ -446,6 +609,8 @@ class Engine:
         on_old, on_new = old.app_status(a), new.app_status(a)
 
         def stop(c):
+            if not prefix:
+                self.store.patch("apps", id_, state="moving", note="")
             if app_state(c.run(on_new).out, a) not in ("stopped", "absent"):
                 c.run(new.stop_app(a))
             c.wait(on_new, lambda out: app_state(out, a) in ("stopped", "absent"),

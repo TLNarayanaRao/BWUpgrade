@@ -1,3 +1,5 @@
+import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -15,6 +17,7 @@ class Tool:
     def __init__(self, app):
         self.app, self.http = app, TestClient(app, headers=H)
         self.store, self.engine, self.sim = app.state.store, app.state.engine, app.state.sim
+        self.records = app.state.records
 
     def state(self):
         return self.http.get("/api/state").json()
@@ -51,6 +54,29 @@ class Tool:
         assert self.http.post("/api/simulation/fault", json={"kind": kind, "name": name}).status_code == 200
 
 
+# To run the Testing tests against a real, empty Oracle user as well, set BWU_TEST_ORACLE to
+# {"host": "...", "port": 1521, "service": "...", "user": "...", "password": "..."}. Its BWU_ tables are dropped each time.
+ORACLE = json.loads(os.environ.get("BWU_TEST_ORACLE", "null"))
+
+
+def clean_oracle():
+    import oracledb
+    with oracledb.connect(user=ORACLE["user"], password=ORACLE["password"], host=ORACLE["host"], port=ORACLE["port"],
+                          service_name=ORACLE["service"]) as con, con.cursor() as cur:
+        for t in ("BWU_RECORDS", "BWU_FILES", "BWU_LOCK"):
+            cur.execute(f"BEGIN EXECUTE IMMEDIATE 'DROP TABLE {t} PURGE'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF; END;")
+
+
+def new_tool(path):
+    return Tool(create_app(path, delay=0, wait_seconds=0.2, poll_seconds=0.01))
+
+
 @pytest.fixture
-def tool(tmp_path):
-    return Tool(create_app(tmp_path, delay=0, wait_seconds=0.2, poll_seconds=0.01))
+def tool(tmp_path, request):
+    t = new_tool(tmp_path)
+    if ORACLE and request.node.fspath.basename == "test_testing.py":
+        clean_oracle()
+        r = t.http.put("/api/storage", json={"kind": "oracle", **ORACLE})
+        assert r.status_code == 200, r.text
+    yield t
+    t.records.place.kind == "oracle" and t.records.close()

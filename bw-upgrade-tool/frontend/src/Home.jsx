@@ -1,6 +1,7 @@
 import { count } from './api.js'
 import { Icon } from './icons.jsx'
 import { useTool } from './parts.jsx'
+import { Meter, percent, whole } from './Progress.jsx'
 
 const NOTES = {
   DEV: 'Prove every step here first.', QA: 'Test the moved apps with each team.',
@@ -16,18 +17,22 @@ const SAFE = [
   ['The old servers stay on', 'The tool never shuts them down or deletes their domains.'],
   ['An app never runs on both sides', 'It must be stopped on one side before it starts on the other.'],
   ['You can go back', 'A team\'s apps can return to the old servers.'],
-  ['Everything is recorded', 'Every command and its result is kept, and the Log shows who did what.'],
+  ['A lost connection does no harm', 'Installers run on the server itself. The tool connects again and follows them.'],
+  ['Everything is recorded', 'Every command and its result is kept, and the Log shows who did what. The Testing tab in DEV, QA and Pre-prod keeps the test results of every app.'],
 ]
 const READY = [
-  'New Linux servers that this computer can reach with ssh keys',
-  'The BusinessWorks and plug-in installers, with their silent files, on each new server',
-  'A bwagent_db.json file on each new server',
+  'New Linux servers, and an account that signs in to them over SSH and may run "sudo su - tibco" without a password',
+  'The BusinessWorks and plug-in installers on each new server, unpacked or as zip files',
+  'The address of the EMS server for the new agents, with its user and password',
   'One new Oracle user per environment, from your database team',
+  'One more Oracle user for the test records, if you keep them in Oracle',
   'The list of apps with their delivery teams, read from a domain or from a CSV file',
 ]
 
 export default function Home() {
-  const { envs, servers, apps, settings, live, visit } = useTool()
+  const t = useTool()
+  const { envs, servers, apps, settings, live, visit } = t
+  const { share } = whole(t), busy = t.runs.filter((r) => ['queued', 'running'].includes(r.status))
   const [from, to] = [settings.source_version, settings.target_version].map((v) => v.split('.').slice(0, 2).join('.'))
   return <div className="home">
     <header className="banner"><h1>TIBCO AMX BusinessWorks Interactive Automated Upgrade tool</h1>
@@ -44,6 +49,8 @@ export default function Home() {
         <span className="door-facts"><span>{ready} of {count(s.length, 'server')} upgraded</span><span>{moved} of {count(a.length, 'app')} moved</span></span>
         <span className="door-go">Open {e.name}<Icon name="arrow" /></span></button>
     })}</div>
+    <section className="card so-far"><b className="big">{percent(share)}%</b><div className="grow"><h2>{busy.length ? `Working now in ${[...new Set(busy.map((r) => r.env))].join(' and ')}` : 'The complete upgrade so far'}</h2><Meter value={share} label="Complete upgrade" /></div>
+      <button className="soft" onClick={() => visit('Progress')}><Icon name="chart" />See all progress</button></section>
     <div className="advice mode-note"><Icon name={live ? 'alert' : 'check'} size={24} /><p>{live
       ? <><b>This copy works on real servers.</b> It shows every command and asks before it changes anything.</>
       : <><b>You are in simulation.</b> The servers and apps are examples and no real server is contacted, so you can try every button.</>}</p></div>

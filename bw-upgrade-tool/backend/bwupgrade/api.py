@@ -1,24 +1,32 @@
 """HTTP API for the React screens. It listens on this computer only."""
 import csv
 import io
+import re
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .commands import HOST, NAME, ORA_NAME, ORA_USER, PATH, VERSION, mask, parse_csv, pick
+from .access import add_access
+from .commands import HOST, NAME, ORA_NAME, ORA_USER, PATH, VERSION, parse_csv, pick
+from .console import Console, source_of
 from .engine import ACTIVE, ENVS, Engine
 from .plan import Blocked, StepError
-from .runners import SimRunner, SshRunner
-from .seed import sample_database, sample_install, seed
+from .runners import SimRunner
+from .seed import complete_sample, sample_database, sample_install, seed
+from .records import Records
+from .ssh import SshRunner
 from .store import Store
+from .testing import add_testing
+from .vault import Vault
 
-WORK = ("upgrade", "prepare", "cutover", "rollback")
+WORK = ("upgrade", "check", "prepare", "cutover", "rollback")
+BUILD = 6                   # the screens ask for a restart when they are newer than the running server; raise both together
 LOCAL = ("127.0.0.1", "localhost", "[::1]", "testserver")
 SERVER_FIELDS = {"old_host": HOST, "new_host": HOST, "old_home": PATH, "new_home": PATH, "old_agent": NAME,
                  "new_agent": NAME, "backup_dir": PATH, "installer_dir": PATH, "response_file": PATH,
@@ -36,8 +44,8 @@ class ServerIn(BaseModel):
     new_agent: str
     backup_dir: str = "/opt/tibco/tmp/BackupDomain"
     installer_dir: str
-    response_file: str
-    agent_config: str
+    response_file: str = ""       # empty: the tool fills in TIBCO's own sample
+    agent_config: str = ""        # empty: the same for the bwagent file
 
 
 class DomainIn(BaseModel):
@@ -57,7 +65,7 @@ class DatabaseIn(BaseModel):
 class PluginIn(BaseModel):
     name: str = Field(min_length=1, max_length=60)
     folder: str
-    response: str
+    response: str = ""
 
 
 class InstallIn(BaseModel):
@@ -65,6 +73,8 @@ class InstallIn(BaseModel):
     plugins: list[PluginIn] = Field(max_length=12)
     ems_dir: str
     jars_dir: str = ""
+    accept_license: bool = False
+    activation: str = Field("", max_length=600)        # kept with the passwords
 
 
 class WaveIn(BaseModel):
@@ -83,12 +93,23 @@ class StartIn(BaseModel):
     early: bool = False
     accept_warnings: bool = False
     resume: str | None = None
+    by_hand: list[str] = []
 
 
 class AutoIn(BaseModel):
     on: bool
     confirm: str = ""
     accept_warnings: bool = False
+
+
+class StorageIn(BaseModel):
+    kind: str
+    host: str = Field("", max_length=200)
+    port: int = Field(1521, ge=1, le=65535)
+    service: str = Field("", max_length=100)
+    user: str = Field("", max_length=130)
+    password: str = Field("", max_length=200)
+    use_existing: bool = False         # the new place has records already, and the person has seen that
 
 
 class SettingsIn(BaseModel):
@@ -106,19 +127,24 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
     data = Path(data_dir) / ("live" if live else "simulation")
     store = Store(data / "upgrade.db")
     sim = None
+    vault = Vault(data)
     if live:
-        runner = runner or SshRunner()
+        runner = runner or SshRunner(store, vault, data)
     else:
         sim = runner = SimRunner(store, data / "servers.json", delay)
         if not store.all("servers"):
             seed(store)
             sim.reset()
+        complete_sample(store, vault)
         # Records from before the one-button upgrade have no database details.
         store.set_settings(databases={**{e: sample_database(e) for e in ENVS}, **store.settings()["databases"]},
                            installs={**{e: sample_install(e) for e in ENVS}, **store.settings()["installs"]})
     store.set_settings(mode="live" if live else "simulation")
     store.pin_target()
-    engine = Engine(store, runner, wait_seconds or (300 if live else 5), poll_seconds or (5 if live else 0.5))
+    runner = Console(runner, store, vault, data, live)
+    engine = Engine(store, runner, vault, wait_seconds or (300 if live else 5), poll_seconds or (5 if live else 0.5))
+    records = Records(store, data, "live" if live else "simulation")
+    runner.more_secrets = lambda: [p for p in (getattr(records.place, "_password", None),) if p]
     stop = threading.Event()
 
     @asynccontextmanager
@@ -128,7 +154,8 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         stop.set()
 
     app = FastAPI(title="BusinessWorks upgrade tool", lifespan=life, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.store, app.state.engine, app.state.sim = store, engine, sim
+    app.state.store, app.state.engine, app.state.sim, app.state.records = store, engine, sim, records
+    app.state.console = runner
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -157,14 +184,21 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         need(not any(r["status"] in ACTIVE and r["env"] == env for r in store.all("runs")),
              f"Work is running in {env}. Wait for it to finish.")
 
+    def tail(step):
+        """The newest line that the running command printed, so that people see it move."""
+        lines = [ln.strip() for ln in (step["log"][-1].get("out") or step["log"][-1].get("note") or "").splitlines() if ln.strip()] if step["log"] else []
+        return lines[-1][:160] if lines else ""
+
     @app.get("/api/state")
     def state():
         runs = store.all("runs")
-        newest = {r["target_id"]: r["id"] for r in runs}
+        lane = lambda r: (r["target_id"], r["kind"] == "check")  # noqa: E731
+        newest = {lane(r): r["id"] for r in runs}
         for r in runs:
-            if newest[r["target_id"]] == r["id"]:       # enough to draw live progress, without the commands
+            if newest[lane(r)] == r["id"]:       # enough to draw live progress, without the commands
                 r["progress"] = [{k: s.get(k) for k in ("key", "label", "phase", "item", "app_id", "status", "error",
-                                                        "started", "ended")} for s in r["steps"]]
+                                                        "started", "ended")} | ({"tail": tail(s)} if s["status"] == "running" else {})
+                                 for s in r["steps"]]
             r["done"] = sum(s["status"] == "done" for s in r["steps"])
             r["total"] = len(r["steps"])
             r["now"] = next((s["label"] for s in r["steps"] if s["status"] == "running"), None)
@@ -174,16 +208,38 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         for w in waves:
             w["warnings"] = engine.wave_warnings(w)
         settings = store.settings()
+        domains = store.all("domains")
+        if sim:
+            for d in domains:
+                d["appnodes"] = sim.nodes(d)
         return {"envs": [{"name": e, "blocked": engine.open_reason(e), "ready": engine.env_ready(e),
                           "signed_off": settings["signed_off"].get(e)} for e in ENVS],
-                "servers": store.all("servers"), "domains": store.all("domains"), "apps": store.all("apps"),
-                "waves": waves, "runs": runs[::-1][:200], "settings": settings}
+                "servers": store.all("servers"), "domains": domains, "apps": store.all("apps"),
+                "waves": waves, "runs": runs[::-1][:200], "settings": settings,
+                "storage": records.view(), "build": BUILD, "saved": vault.names()}
 
     @app.get("/api/runs/{id_}")
     def run(id_: str):
         r = store.get("runs", id_)
         need(r, "That run no longer exists.")
         return r
+
+    @app.get("/api/console")
+    def console(after: int = 0):
+        """What changed in the live console since the last question."""
+        return runner.since(after)
+
+    @app.get("/api/console/{id_}")
+    def console_entry(id_: int):
+        e = runner.one(id_)
+        need(e, "This entry is no longer kept.")
+        return e
+
+    @app.get("/api/console-text")
+    def console_text(env: str = "", hosts: str = ""):
+        name = re.sub(r"[^A-Za-z0-9.-]", "", f"console-{env}-{hosts}".strip("-").lower()) or "console"
+        return Response(runner.text(env, hosts), media_type="text/plain; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{name}.txt"'})
 
     @app.get("/api/audit")
     def audit():
@@ -200,7 +256,7 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
     def start(body: StartIn, request: Request):
         need(body.kind in WORK, "Unknown kind of work.")
         r = engine.start(body.kind, body.target_id, who(request), body.confirm, body.early, body.accept_warnings,
-                         body.resume)
+                         body.resume, body.by_hand)
         return {"id": r["id"]}
 
     @app.post("/api/envs/{env}/sign-off")
@@ -209,11 +265,53 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         engine.sign_off(env, who(request))
         return {}
 
+    @app.delete("/api/envs/{env}/sign-off")
+    def reopen(env: str, request: Request):
+        need(env in ENVS, "Unknown environment.")
+        engine.reopen(env, who(request))
+        return {}
+
+    @app.get("/api/waves/{id_}/warnings")
+    def warnings(id_: str):
+        """What a person should know before this move. Asked only when it is needed, because it reads the test records."""
+        w = store.get("waves", id_)
+        need(w, "That move no longer exists.")
+        return engine.all_warnings(w)
+
+    @app.get("/api/runs/{id_}/resume")
+    def resume_plan(id_: str):
+        """Where each server, domain or app continues, and which steps are left."""
+        return engine.resume_plan(id_)
+
+    @app.get("/api/runs/{id_}/report")
+    def run_report(id_: str):
+        """Every command of a run with its result, as text, for a change ticket."""
+        r = store.get("runs", id_)
+        need(r, "That run no longer exists.")
+        out = [r["title"], f"Status: {r['status']}", f"Started by {r['by']} at {r['created']}", f"Ended at {r['ended'] or '-'} (UTC)",
+               "Simulation: no real server was contacted" if sim else "Real servers", ""]
+        for x in r.get("stops", []):
+            out += [f"Stopped at {x['at']} ({x['status']}), resumed by {x['by']} at {x['resumed']}"]
+            out += [f"   {s['label']}: {s['error']}" for s in x["steps"]] + ([f"   {x['error']}"] if x["error"] else []) + [""]
+        for n, s in enumerate(r["steps"], 1):
+            out += [f"{n}. {s['label']}: {s['status']}", f"   {s['started'] or '-'} to {s['ended'] or '-'}"]
+            out += [f"   Problem: {s['error']}"] if s["error"] else []
+            for c in s["log"]:
+                if "note" in c:
+                    out.append(f"   Note: {c['note']}")
+                    continue
+                out.append(f"   [{c['host']}] {c['command']}")
+                out += [f"      {ln}" for ln in (c["out"] + c["err"]).splitlines()] + ([f"      ended with code {c['code']}"] if c["code"] else [])
+            out.append("")
+        day = r["created"][:10]
+        return Response("\r\n".join(out), media_type="text/plain; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{r["env"].lower()}-{r["kind"]}-{day}.txt"'})
+
     # inventory -----------------------------------------------------------
     def check_server(body, id_=None):
         need(body.env in ENVS, "Unknown environment.")
         for f, rule in SERVER_FIELDS.items():
-            need(rule.match(getattr(body, f)), f"{f.replace('_', ' ').capitalize()} has characters that are not allowed.")
+            need(f in ("response_file", "agent_config") and not getattr(body, f) or rule.match(getattr(body, f)), f"{f.replace('_', ' ').capitalize()} has characters that are not allowed.")
         for f in ("old_home", "new_home", "backup_dir", "installer_dir", "response_file", "agent_config"):
             need(".." not in getattr(body, f), f"{f.replace('_', ' ').capitalize()} must not contain '..'.")
         need(body.old_host != body.new_host,
@@ -243,6 +341,9 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         need(old["status"] != "ready", "This server is already set up, so its details are fixed.")
         need(old["env"] == body.env, "A server cannot change environment. Remove it and add it again.")
         check_server(body, id_)
+        moved = any(old[k] != getattr(body, k) for k in ("old_host", "new_host", "old_home", "new_home"))
+        if any(old[k] != getattr(body, k) for k in SERVER_FIELDS):
+            engine.redo(old["env"], lambda s: s["item"] == id_ and (moved or s["phase"] != "Install"))
         store.log(name, f"Changed server {body.name}")
         return store.put("servers", {**old, **body.model_dump()})
 
@@ -270,6 +371,28 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         store.log(name, f"Added domain {body.name}")
         return store.put("domains", {**body.model_dump(), "status": "not started"})
 
+    @app.delete("/api/domains/{id_}")
+    def drop_domain(id_: str, request: Request):
+        name = who(request)
+        d = store.get("domains", id_)
+        need(d, "That domain no longer exists.")
+        idle(d["env"])
+        need(d["status"] == "not started", "This domain is on the new servers. Undo it there first.")
+        mine = [a["id"] for a in store.all("apps") if a["domain_id"] == id_]
+        free(mine)
+        for i in mine:
+            store.delete("apps", i)
+        store.delete("domains", id_)
+        store.log(name, f"Removed domain {d['name']} and its {len(mine)} apps from the list")
+        return {}
+
+    def free(ids):
+        planned = {i: w["name"] for w in store.all("waves") for i in w["app_ids"]}
+        for i in ids:
+            a = store.get("apps", i)
+            need(i not in planned, f"{a['name']} is part of {planned.get(i)}. Take it out of that move first.")
+            need(a["state"] == "on old", f"{a['name']} is already on the new servers, so it stays in the list.")
+
     @app.put("/api/envs/{env}/database")
     def set_database(env: str, body: DatabaseIn, request: Request):
         name = who(request)
@@ -286,6 +409,8 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         for other, x in saved.items():
             need(other == env or same(x) != same(db), f"{other} already uses this database user. Each environment needs its own.")
         store.set_settings(databases={**saved, env: db})
+        if saved.get(env) != db:
+            engine.redo(env, lambda s: s["key"] == "database" or s["key"].split(":")[-1] in ("check_new", "configure", "driver"))
         store.log(name, f"Changed the Oracle details for {env}")
         return db
 
@@ -299,15 +424,27 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         need(NAME.match(body.network), "The network name is empty or has characters that are not allowed.")
         need(not any(e != env and x["network"] == body.network for e, x in store.settings()["installs"].items()),
              "Another environment already uses this network name. Each one needs its own.")
-        for p in (*(x for i in body.plugins for x in (i.folder, i.response)), body.ems_dir, *filter(None, (body.jars_dir,))):
+        for p in (*(x for i in body.plugins for x in (i.folder, *filter(None, (i.response,)))), body.ems_dir, *filter(None, (body.jars_dir,))):
             need(PATH.match(p) and ".." not in p, f"This path is not allowed: {p or '(empty)'}")
-        store.set_settings(installs={**store.settings()["installs"], env: body.model_dump()})
+        old, new = store.settings()["installs"].get(env), body.model_dump(exclude={"activation"})
+        activation = body.activation.strip()
+        if activation:
+            need(activation.startswith("/") or activation.lower().startswith(("http://", "https://")), "The activation is the address of "
+                 "your TIBCO Activation Service, or the full path of the folder with the license file on the new servers.")
+            vault.set(f"activation:{env}", activation)
+        store.set_settings(installs={**store.settings()["installs"], env: new})
+        if old != new or activation:
+            engine.redo(env, lambda s: s["key"].split(":")[-1] in ("check_new", "configure", "ems", "jars"))
         store.log(name, f"Changed the installation files for {env}")
-        return body
+        return new
+
+    add_access(app, store, engine, vault, runner, who, idle, live)
 
     @app.post("/api/domains/{id_}/undo")
     def undo_domain(id_: str, request: Request, confirm: str = ""):
-        engine.undo_domain(id_, who(request), confirm)
+        name, d = who(request), store.get("domains", id_)
+        with runner.doing(env=d and d["env"], title=f"Remove {d['name'] if d else 'a domain'} from the new servers", by=name, **source_of(engine.undo_domain)):
+            engine.undo_domain(id_, name, confirm)
         return {}
 
     def add_apps(d, rows, team=""):
@@ -337,13 +474,21 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         d = store.get("domains", id_)
         need(d, "That domain no longer exists.")
         old, _ = engine.sides(d)
-        res = runner.run(old.show("apps", d["name"]))
-        need(res.ok, "The old server did not answer: " + mask(res.err.strip()[-300:]))
+        with runner.doing(env=d["env"], title=f"Read apps from {d['name']}", by=name, **source_of(scan)):
+            res = runner.run(old.show("apps", d["name"]))
+            seen = runner.run(old.show("appnodes", d["name"])) if res.ok else res
+        need(res.ok, "The old server did not answer: " + runner.clean(res.err.strip()[-300:]))
         rows = []
         for r in parse_csv(res.out):
             n, v = pick(r, "name", "application", "applicationname", "appname"), pick(r, "version", "applicationversion")
             ear = pick(r, "archive", "archivename", "ear") or f"{n}_{v}{'.0' if v.count('.') == 1 else ''}.ear"
             rows.append((n, v, pick(r, "appspace", "appspacename"), ear, ""))
+        # The names of the AppNodes are only shown to people, so the apps are kept even without them.
+        res, nodes = seen, {}
+        for r in parse_csv(res.out) if res.ok else []:
+            nodes.setdefault(pick(r, "appspace", "appspacename"), []).append(pick(r, "name", "appnode", "appnodename"))
+        if nodes:
+            store.patch("domains", id_, appnodes=nodes)
         out = add_apps(d, rows)
         store.log(name, f"Read apps from {d['name']}: {out['added']} added")
         return out
@@ -387,6 +532,19 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         store.log(name, f"Set team {team} on {len(ids)} apps")
         return {}
 
+    @app.post("/api/apps/remove")
+    async def remove_apps(request: Request):
+        """Take apps off the list, such as a wrong line of a CSV file. Nothing changes on any server."""
+        name = who(request)
+        ids = [i for i in (await request.json()).get("ids", []) if store.get("apps", i)]
+        for env in {store.get("apps", i)["env"] for i in ids}:
+            idle(env)
+        free(ids)
+        for i in ids:
+            store.delete("apps", i)
+        store.log(name, f"Removed {len(ids)} apps from the list")
+        return {"removed": len(ids)}
+
     # moves ---------------------------------------------------------------
     def check_wave(body, id_=None):
         need(body.env in ENVS, "Unknown environment.")
@@ -429,7 +587,9 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         name = who(request)
         w = store.get("waves", id_)
         need(w, "That move no longer exists.")
-        need(w["status"] == "planned", "Only a move that has not been prepared can be removed.")
+        idle(w["env"])
+        need(not any(a["state"] in ("moved", "moving", "attention") for a in engine._wave_apps(w)),
+             "Apps in this move are on the new servers. Move them back first.")
         store.delete("waves", id_)
         store.log(name, f"Removed {w['name']}")
         return {}
@@ -443,11 +603,13 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
             need(w["status"] == "prepared", "Prepare the apps first.")
             need(datetime.fromisoformat(w["planned_at"]) > datetime.now(timezone.utc), "The planned time has passed.")
             need(w["env"] != "Prod" or body.confirm == "Prod", "Type Prod to confirm work on production.")
-            warnings = engine.wave_warnings(w)
+            warnings = engine.all_warnings(w)
             need(not warnings or body.accept_warnings, "Confirm these first: " + " ".join(warnings))
         store.log(name, f"Turned {'on' if body.on else 'off'} automatic start for {w['name']}")
         store.patch("waves", id_, auto_start=body.on, approved_by=name, accepted_warnings=body.accept_warnings, note="")
         return {}
+
+    remember_apps, engine.test_warnings = add_testing(app, store, records, who)
 
     # settings ------------------------------------------------------------
     @app.put("/api/settings")
@@ -467,6 +629,50 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         store.log(name, "Changed settings: " + ", ".join(f"{k.replace('_', ' ')} = {v}" for k, v in new.items()))
         return store.settings()
 
+    # where the test records are kept ---------------------------------------
+    def place(body):
+        if body.kind == "local":
+            return records.local, None
+        need(body.kind == "oracle", "Choose where to keep the records.")
+        cfg = {"host": body.host.strip(), "port": body.port, "service": body.service.strip(), "user": body.user.strip()}
+        need(HOST.match(cfg["host"]) and cfg["service"] and cfg["user"], "Enter the host, the service name and the user.")
+        return records.oracle(cfg, body.password), cfg
+
+    def asking(body):
+        return runner.python(f"oracledb.connect(user={body.user!r}, dsn='{body.host}:{body.port}/{body.service}'); SELECT COUNT(*) FROM BWU_RECORDS"
+                             if body.kind == "oracle" else "open the test records on this computer", body.host if body.kind == "oracle" else "")
+
+    @app.post("/api/storage/check")
+    def check_storage(body: StorageIn, request: Request):
+        """Sign in and count. Changes nothing."""
+        name = who(request)
+        with runner.doing(title="Check the place for the test records", by=name, **source_of(check_storage)), asking(body) as box:
+            new, _ = place(body)
+            out = {"there": new.count(), "here": records.count()}
+            if new.kind == "oracle":
+                out["version"] = new.version()
+                new.close()
+            box["out"] = f"{'Oracle ' + out['version'] if 'version' in out else 'This computer'}: {out['there']} records there now"
+        return out
+
+    @app.put("/api/storage")
+    def set_storage(body: StorageIn, request: Request):
+        name = who(request)
+        new, cfg = place(body)
+        there = new.count()
+        same = new.kind == records.place.kind and (new.kind == "local" or cfg == {k: records.view()[k] for k in cfg})
+        need(same or not there or not records.count() or body.use_existing,
+             f"That place already holds {there} test records. Confirm that you want to use those.")
+        if not same and not there:
+            remember_apps()
+        with runner.doing(title="Choose the place for the test records", by=name, **source_of(records.switch)), \
+                runner.python("create the tables if they are missing, then copy the test records" if cfg else "copy the test records to this computer", body.host) as box:
+            copied = records.switch(new, cfg)
+            box["out"] = f"{0 if same else copied} records copied"
+        store.log(name, "Test records are kept " + (f"in Oracle, {cfg['user']} in {cfg['service']} on {cfg['host']}" if cfg else "on this computer")
+                  + (f". {copied} copied" if copied and not same else ""))
+        return {"copied": 0 if same else copied, "there": there}
+
     @app.post("/api/simulation/reset")
     def reset(request: Request):
         name = who(request)
@@ -474,9 +680,10 @@ def create_app(data_dir, live=False, delay=0.25, wait_seconds=None, poll_seconds
         for e in ENVS:
             idle(e)
         seed(store)
+        complete_sample(store, vault)
         store.set_settings(mode="simulation")
         store.pin_target()
-        sim.reset()
+        runner.reset()
         store.log(name, "Reset the simulation")
         return {}
 

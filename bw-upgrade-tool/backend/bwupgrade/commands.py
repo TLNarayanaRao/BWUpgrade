@@ -6,9 +6,13 @@ SOURCES maps each command to the page it comes from.
 
 Commands are written for Linux servers. Windows servers are not supported yet.
 """
+import json
 import re
 import shlex
 from dataclasses import dataclass, field
+from xml.sax.saxutils import escape
+
+from .plan import StepError
 
 DOCS = "https://docs.tibco.com/pub/activematrix_businessworks/6.13.0/doc/bw-ent-html/"
 SOURCES = {
@@ -39,7 +43,7 @@ ORA_USER = re.compile(r"^(C##)?[A-Z][A-Z0-9_]{0,29}$")
 ORA_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.]{0,99}$")
 ORA_RIGHTS = {"CREATE SESSION", "CREATE SEQUENCE", "CREATE TABLE"}     # the three that TIBCO lists
 VERSION = re.compile(r"^\d+\.\d+\.\d+$")
-SECRET = re.compile(r"(-(?:ksPwd|sslPwd|password|pwd)\s+)(\S+)|((?:password|passwd|secret|TIB_ACTIVATION)[^=\s]*\s*=\s*)(\S+)",
+SECRET = re.compile(r"(-(?:ksPwd|sslPwd|password|pwd)\s+)(\S+)|((?:password|passwd|secret|TIB_ACTIVATION)(?:[^=\s]*\s*=|[\"']?\s*:)\s*)(\S+)",
                     re.I)
 
 q = shlex.quote
@@ -60,12 +64,61 @@ class Cmd:
     copy_to: tuple = None        # (host, path): copy a file between servers
     copy_from: str = None
     writes: bool = False         # changes something on the server
+    long: bool = False           # runs on its own on the server, so that a lost connection does not stop it
+    token: str = ""              # tells two long commands with the same text apart
 
     def view(self):
-        text = (f"scp {self.host}:{self.copy_from} {self.copy_to[0]}:{self.copy_to[1]}"
+        text = (f"copy {self.host}:{self.copy_from} {self.copy_to[0]}:{self.copy_to[1]}"
                 if self.copy_to else self.shell)
         return {"host": self.host, "command": mask(text), "writes": self.writes,
                 "source": SOURCES.get(self.kind)}
+
+
+def find_in(folder, pattern):
+    """Shell text that sets $i to the installer file in a folder, or up to two folders deeper if there is only one."""
+    f = q(folder)
+    return (f"f=$(find -L {f} -maxdepth 1 -type f -name '{pattern}' | sort); "
+            f"[ -n \"$f\" ] || f=$(find -L {f} -maxdepth 3 -type f -name '{pattern}' | sort); "
+            f"[ -n \"$f\" ] || {{ echo {q(f'There is no {pattern} in {folder}.')} >&2; exit 3; }}; "
+            "[ \"$(echo \"$f\" | sed 's|/[^/]*$||' | sort -u | wc -l)\" = 1 ] || "
+            f"{{ echo {q(f'There is more than one TIBCO installer under {folder}. Give the folder of the right one.')} >&2; exit 3; }}; "
+            'i=$(echo "$f" | head -1); ')
+
+
+# --- files that the tool fills in ------------------------------------------
+
+def fill_silent(text, home, activation=""):
+    """TIBCO's sample silent file with the new TIBCO home, the accepted licence and the activation in it."""
+    parts = re.split(r"(<!--.*?-->)", text, flags=re.S)          # the sample explains itself in comments
+    values = {"installationRoot": home, "acceptLicense": "true", **({"TIB_ACTIVATION": activation} if activation else {})}
+    for key, value in values.items():
+        entry = f'<entry key="{key}">{escape(value)}</entry>'
+        rule = re.compile(rf'<entry\s+key="{key}"\s*(?:/>|>.*?</entry>)', re.S)
+        seen = 0
+        for i in range(0, len(parts), 2):
+            parts[i], n = rule.subn(lambda _: entry, parts[i])   # noqa: B023
+            seen += n
+        if not seen and key != "TIB_ACTIVATION":
+            raise StepError(f"TIBCO's sample silent file has no {key} entry, so the tool cannot fill it in. Give your own silent file.")
+        if not seen:
+            parts[-1] = parts[-1].replace("</properties>", entry + "\n</properties>")
+            if entry not in parts[-1]:
+                raise StepError("TIBCO's sample silent file does not end as expected. Give your own silent file.")
+    return "".join(parts)
+
+
+AGENT_KEYS = ("membername", "bwagentnetworkname", "dbtype", "dbdriver", "dbconnectionurl", "dbuser", "dbpassword",
+              "emsserverurl", "emsusername", "emsuserpassword")
+
+
+def fill_agent(text, values):
+    """TIBCO's bwagent file with these values in it. The other lines stay as they are."""
+    for key, value in values.items():
+        rule = re.compile(rf'^([ \t]*\{{?[ \t]*"?{key}"?[ \t]*:[ \t]*)("(?:[^"\\]|\\.)*"|[^",}}\r\n]*)', re.I | re.M)
+        text, n = rule.subn(lambda m: m.group(1) + (value if value == "true" else json.dumps(value)), text)   # noqa: B023
+        if n != 1 and key in AGENT_KEYS:
+            raise StepError(f"TIBCO's bwagent file has {n or 'no'} lines for {key}, so the tool cannot fill it in. Give your own agent settings file.")
+    return text
 
 
 def short(version):
@@ -81,11 +134,11 @@ class Side:
         self.bw = f"{self.home}/bw/{short(version)}"
         self.bin = f"{self.bw}/bin"
 
-    def cmd(self, kind, shell, writes=False, timeout=300, **args):
-        return Cmd(kind, self.host, shell, {**args, "side": self.side}, timeout, writes=writes)
+    def cmd(self, kind, shell, writes=False, timeout=300, long=False, **args):
+        return Cmd(kind, self.host, shell, {**args, "side": self.side}, timeout, writes=writes, long=long)
 
-    def admin(self, kind, tail, writes=False, timeout=300, **args):
-        return self.cmd(kind, f"cd {q(self.bin)} && ./bwadmin {tail}", writes, timeout, **args)
+    def admin(self, kind, tail, writes=False, timeout=300, long=False, **args):
+        return self.cmd(kind, f"cd {q(self.bin)} && ./bwadmin {tail}", writes, timeout, long, **args)
 
     # --- read-only -------------------------------------------------------
     def facts(self):
@@ -95,10 +148,17 @@ class Side:
                         'echo "mem_mb=$(awk \'/MemTotal/{print int($2/1024)}\' /proc/meminfo)"; '
                         'echo "disk_mb=$(df -Pm "$d" | awk \'NR==2{print $4}\')"')
 
-    def installed(self):
+    def space(self, domain, folder):
+        """Room for the backup of a domain. Its archives are nearly all of its size."""
+        return self.cmd("space", 'd={}; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; '.format(q(folder)) +
+                        f"n=$(du -sm {q(self.bw + '/domains/' + domain + '/archives')} 2>/dev/null | cut -f1); "
+                        'echo "need_mb=${n:-0}"; echo "free_mb=$(df -Pm "$d" | awk \'NR==2{print $4}\')"')
+
+    def installed(self, started=""):
+        """started is the note that the tool leaves while an installer runs. If it is still there, the installer did not finish."""
         return self.cmd("installed",
-                        f"if [ -x {q(self.bin + '/bwadmin')} ]; then echo INSTALLED; else echo MISSING; fi",
-                        version=self.version)
+                        f"if [ -x {q(self.bin + '/bwadmin')} ]; then echo INSTALLED; else echo MISSING; fi"
+                        + (f"; [ ! -e {q(started)} ] || echo UNFINISHED" if started else ""), version=self.version, started=started)
 
     def agents(self):
         return self.admin("show_agents", "show agents")
@@ -146,6 +206,17 @@ class Side:
     def mkdir(self, path):
         return self.cmd("mkdir", f"mkdir -p {q(path)} && chmod 700 {q(path)}", True, path=path)
 
+    def note_start(self, path):
+        return self.cmd("note_start", f"date > {q(path)}", True, path=path)
+
+    def note_end(self, path):
+        return self.cmd("note_end", f"rm -f {q(path)}", True, path=path)
+
+    def set_aside(self, folder):
+        """Keep what an earlier backup left there under another name, and start with an empty folder."""
+        return self.cmd("set_aside", f"if [ -n \"$(ls -A {q(folder)} 2>/dev/null)\" ]; then n={q(folder)}-$(date +%Y%m%d-%H%M%S) && "
+                        f"mv {q(folder)} \"$n\" && echo \"$n\"; fi", True, path=folder)
+
     def tar_config(self, folder):
         return self.cmd("tar_config",
                         f"umask 077 && tar -czf {q(folder + '/config-before-upgrade.tgz')} "
@@ -158,13 +229,33 @@ class Side:
                         f"grep -qF {q(self.home)} {q(path)} && echo HOME", path=path)
 
     def install(self, folder, response, kind="install", name=""):
-        # TIBCO's packages name the installer in either of these ways.
-        find = "i=$(ls TIBCOUniversalInstaller-lnx-x86-64.bin TIBCOUniversalInstaller.bin 2>/dev/null | head -1)"
-        return self.cmd(kind, f"cd {q(folder)} && {find}; \"./${{i:?no installer in this folder}}\" -silent "
-                        f"-V responseFile={q(response)}", True, 3600, version=self.version, name=name)
+        return self.cmd(kind, find_in(folder, "TIBCOUniversalInstaller*.bin") + '{ [ -x "$i" ] || chmod u+x "$i"; } && '
+                        f'cd "$(dirname "$i")" && "./${{i##*/}}" -silent -V responseFile={q(response)}',
+                        True, 7200, True, version=self.version, name=name)
 
-    def plugin(self, p):
-        return self.install(p["folder"], p["response"], "plugin", p["name"])
+    def unzip(self, archive, folder):
+        return self.cmd("unzip", f"mkdir -p {q(folder)} && unzip -qo {q(archive)} -d {q(folder)}", True, 3600, True)
+
+    def read_silent(self, source):
+        """TIBCO's own sample of the silent file, from the installer's folder or its zip file."""
+        if source.lower().endswith(".zip"):
+            return self.cmd("read_silent", f"n=$(unzip -Z1 {q(source)}) || exit 1; "
+                            "n=$(echo \"$n\" | grep -E '(^|/)TIBCOUniversalInstaller[^/]*[.]silent$' | head -1); "
+                            "[ -n \"$n\" ] || { echo 'There is no TIBCOUniversalInstaller .silent file in this zip file.' >&2; exit 3; }; "
+                            f"unzip -p {q(source)} \"$n\"")
+        return self.cmd("read_silent", find_in(source, "TIBCOUniversalInstaller*.silent") + 'cat "$i"')
+
+    def read_agent(self):
+        """TIBCO's own bwagent file, as the installer left it."""
+        return self.cmd("read_agent", f"cat {q(self.bw + '/config/bwagent_db.json')}")
+
+    def agent_user(self, user):
+        """TIBCO: a user name with ## cannot come from the bwagent file and goes into bwagent.ini by hand."""
+        key = r"bw\.agent\.technology\.dbems\.db\.userName"
+        ini = q(self.bw + "/config/bwagent.ini")
+        value = user.replace("#", r"\\#")
+        return self.cmd("agent_user", f"sed -i -E {q(f's/^({key}[[:space:]]*=).*/' + chr(92) + '1' + value + '/I')} {ini} && "
+                        f"{{ grep -qiE {q('^' + key + '=.')} {ini} || echo {q(key.replace(chr(92), '') + '=' + user.replace('#', chr(92) + '#'))} >> {ini}; }}", True, user=user)
 
     def ems_driver(self, folder):
         return self.cmd("ems_driver", f"cd {q(self.bin)} && ./bwinstall ems-driver "
@@ -192,8 +283,6 @@ class Side:
         return self.admin("enterprise_mode", "mode enterprise", True)
 
     # --- Oracle ----------------------------------------------------------
-    # The tool never sees a password. The administrator signs in through an Oracle wallet on
-    # the new server, and the new user's password is read there from the agent settings file.
     def db_reach(self, db):
         return self.cmd("db_reach", f"timeout 10 bash -c {q(': < /dev/tcp/' + db['host'] + '/' + str(db['port']))} "
                         "2>/dev/null && echo OPEN || echo CLOSED")
@@ -201,11 +290,12 @@ class Side:
     def db_login(self, db, config, by_sid=False):
         """Sign in as the agent's own user and list what it may do. Reads only.
 
-        The password comes from the agent settings file on this server and goes to sqlplus
-        through a pipe, so it is in no command line and does not leave the server.
+        The password comes from the agent settings file on this server or, without one, from the
+        input. It goes to sqlplus through a pipe, so it is in no command line.
         """
         read = (r"""pw=$(sed -nE 's/(^|.*[^[:alnum:]])dbpassword"?[[:space:]]*:[[:space:]]*("([^"]*)"|([^",}[:space:]]+)).*/\3\4/Ip' """ + q(config) + " | head -1) && "
                 r"""case "$pw" in ''|'#!'*|*\\*) echo NOPASSWORD; exit 0;; esac && """)
+        read = read if config else "IFS= read -r pw; "
         name = "SID" if by_sid else "SERVICE_NAME"
         target = (f"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST={db['host']})(PORT={db['port']}))"
                   f"(CONNECT_DATA=({name}={db['service']})))")
@@ -245,16 +335,16 @@ class Side:
 
     def backup_domain(self, folder, domain):
         return self.admin("backup_domain", f"backup -s {q(f'{folder}/{domain}.cmd')} domain {q(domain)}",
-                          True, 1800, domain=domain, path=f"{folder}/{domain}.cmd")
+                          True, 7200, True, domain=domain, path=f"{folder}/{domain}.cmd")
 
     def write(self, path, note=""):
         return self.cmd("write", f"umask 077 && cat > {q(path)}", True, path=path, note=note)
 
     def pack(self, folder, archive):
-        return self.cmd("pack", f"tar -czf {q(archive)} -C {q(folder)} .", True, 1800, path=archive)
+        return self.cmd("pack", f"tar -czf {q(archive)} -C {q(folder)} .", True, 3600, True, path=archive)
 
     def unpack(self, archive, folder):
-        return self.cmd("unpack", f"tar -xzf {q(archive)} -C {q(folder)}", True, 1800, path=folder)
+        return self.cmd("unpack", f"tar -xzf {q(archive)} -C {q(folder)}", True, 3600, True, path=folder)
 
     def pack_settings(self, archive):
         """The files that TIBCO's installer carries over by itself when it upgrades in place."""
@@ -282,7 +372,7 @@ class Side:
 
     def restore_structure(self, folder, path, domain):
         return self.cmd("restore_structure",
-                        f"cd {q(folder)} && {q(self.bin + '/bwadmin')} -f eoe {q(path)}", True, 1800,
+                        f"cd {q(folder)} && {q(self.bin + '/bwadmin')} -f eoe {q(path)}", True, 3600, True,
                         domain=domain, path=path)
 
     def start_appspace(self, domain, space):

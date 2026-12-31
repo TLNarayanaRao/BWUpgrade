@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { call, forInput, when, zone } from './api.js'
 import { useActions, waveInfo } from './actions.jsx'
 import { Icon } from './icons.jsx'
@@ -6,7 +6,8 @@ import { DateTile } from './Overview.jsx'
 import { Dialog, Empty, Status, useTool } from './parts.jsx'
 
 export default function Moves({ env }) {
-  const { envs, waves, apps, runs, open, act } = useTool()
+  const tool = useTool()
+  const { envs, waves, apps, runs, open, act } = tool
   const go = useActions()
   const [edit, setEdit] = useState(null)
   const [auto, setAuto] = useState(null)
@@ -38,6 +39,8 @@ export default function Moves({ env }) {
             ? <button onClick={() => act(() => call('POST', `waves/${w.id}/auto`, { on: false }), 'Automatic start is off.')}>Turn off automatic start</button>
             : <button onClick={() => setAuto(w)}><Icon name="clock" />Start by itself at the planned time</button>)}
           {!busy && onNew && <button className={attention ? 'main' : ''} onClick={() => go.back(w)}><Icon name="back" />Move back</button>}
+          {!busy && onNew && !attention && env !== 'Prod' && <button onClick={() => tool.go('Testing/Test execution')}><Icon name="check" />Record its tests</button>}
+          {busy && <button className="main" onClick={() => tool.watch(env)}><Icon name="terminal" />Live commands and output</button>}
           {last && <button className="ghost" onClick={() => open(last.id)}>Details</button>}
           {!busy && w.status !== 'moved' && <button className="ghost" onClick={() => setEdit(w)}>Edit</button>}
         </div></article>
@@ -77,12 +80,16 @@ function Auto({ w, close }) {
   const { act } = useTool()
   const [typed, setTyped] = useState('')
   const [ok, setOk] = useState(false)
+  const [warnings, setWarnings] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => { call('GET', `waves/${w.id}/warnings`).then(setWarnings, (e) => setError(e.message)) }, [w.id])
   return <Dialog title={`Start ${w.name} by itself`} close={close}>
     <p>The move starts at {when(w.planned_at)} if this tool is running on this computer then. If it is more than 30 minutes late, nothing starts.</p>
-    {w.warnings.length > 0 && <label className="check"><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
-      <span>Move anyway. {w.warnings.join(' ')}</span></label>}
+    {error && <p className="bad-text">{error}</p>}
+    {warnings?.length > 0 && <label className="check"><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
+      <span>Move anyway. {warnings.join(' ')}</span></label>}
     {w.env === 'Prod' && <label className="field">Type Prod to confirm<input value={typed} onChange={(e) => setTyped(e.target.value)} /></label>}
-    <div className="actions"><button className="main" disabled={(w.env === 'Prod' && typed !== 'Prod') || (w.warnings.length > 0 && !ok)} onClick={async () => {
+    <div className="actions"><button className="main" disabled={!warnings || (w.env === 'Prod' && typed !== 'Prod') || (warnings.length > 0 && !ok)} onClick={async () => {
       await act(() => call('POST', `waves/${w.id}/auto`, { on: true, confirm: typed, accept_warnings: ok }), 'Automatic start is on.'); close()
     }}>Turn on</button><button onClick={close}>Cancel</button></div></Dialog>
 }
@@ -118,6 +125,6 @@ function Edit({ wave, close }) {
       {!teams.length && !w.id && <p>Every app in {w.env} is already part of a move.</p>}
       {error && <p className="bad-text">{error}</p>}
       <div className="actions"><button className="main">Save</button>
-        {w.id && !fixed && <button type="button" onClick={async () => { if (await act(() => call('DELETE', 'waves/' + w.id), 'Move removed.')) close() }}>Remove move</button>}</div>
+        {w.id && !apps.some((a) => w.app_ids.includes(a.id) && ['moved', 'moving', 'attention'].includes(a.state)) && <button type="button" onClick={async () => { if (await act(() => call('DELETE', 'waves/' + w.id), 'Move removed.')) close() }}>Remove move</button>}</div>
     </form></Dialog>
 }

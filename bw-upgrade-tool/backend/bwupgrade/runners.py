@@ -1,13 +1,17 @@
-"""Where commands go: real servers over SSH, or a simulated set of servers."""
+"""A simulated set of servers. ssh.py is its counterpart for real ones."""
 import json
-import subprocess
 import threading
 import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .commands import ORA_RIGHTS, short
+from .commands import AGENT_KEYS, ORA_RIGHTS, short
+
+
+# What the samples of TIBCO look like, as far as this tool needs them.
+SILENT = '<properties>\n<entry key="acceptLicense">false</entry>\n<entry key="installationRoot">/opt/tibco</entry>\n</properties>\n'
+AGENT = "{\n" + "".join(f'{k}: "",\n' for k in AGENT_KEYS) + "}\n"
 
 
 @dataclass
@@ -19,30 +23,6 @@ class Result:
     @property
     def ok(self):
         return self.code == 0
-
-
-class SshRunner:
-    """Runs commands with the computer's own ssh and scp.
-
-    BatchMode means ssh never asks for a password: sign-in uses the person's
-    keys or agent, and this tool never sees a secret.
-    """
-    OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30"]
-
-    def run(self, cmd, stdin=None):
-        if cmd.copy_to:
-            argv = ["scp", "-3", *self.OPTS, f"{cmd.host}:{cmd.copy_from}", f"{cmd.copy_to[0]}:{cmd.copy_to[1]}"]
-        else:
-            argv = ["ssh", *self.OPTS, "--", cmd.host, cmd.shell]
-        try:
-            p = subprocess.run(argv, input=None if stdin is None else stdin.encode(), capture_output=True,
-                               timeout=cmd.timeout, **({} if stdin is not None else {"stdin": subprocess.DEVNULL}))
-        except subprocess.TimeoutExpired:
-            return Result(124, "", f"No answer after {cmd.timeout} seconds. The command may still be running on "
-                                   f"{cmd.host}: check there before you retry.")
-        except FileNotFoundError:
-            return Result(127, "", f"{argv[0]} is not installed on this computer.")
-        return Result(p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace"))
 
 
 class SimRunner:
@@ -84,6 +64,28 @@ class SimRunner:
         with self.lock:
             self.save(s)
 
+    def require(self, env):
+        """Real servers need an SSH connection first. Pretend ones do not."""
+
+    def forget(self, env=None):
+        """There is no connection to close."""
+
+    def test(self, env, watch):
+        cfg = self.store.settings()["ssh"][env]
+        ends = [(watch(s[side + "_host"], f"sign in as {cfg['user']}; id -un; date +%s"), cfg["run_as"] or cfg["user"])
+                for s in self.store.all("servers") if s["env"] == env for side in ("old", "new")]
+        for end, user in ends:
+            time.sleep(self.delay * 4 / len(ends))
+            end(True, f"{user}\n{int(time.time())}\n")
+        return [{"host": s[side + "_host"], "side": side, "server": s["name"], "status": "ok", "detail": "",
+                 "user": cfg["run_as"] or cfg["user"]}
+                for s in self.store.all("servers") if s["env"] == env for side in ("old", "new")]
+
+    def nodes(self, d):
+        """{AppSpace: [AppNode names]} of a domain on the old servers."""
+        dom = self.load()["nets"].get(f"{d['env']}:old", {}).get(d["name"], {"spaces": {}})
+        return {sp: [f"{sp}-node{n + 1}" for n in range(len(v["nodes"]))] for sp, v in dom["spaces"].items()}
+
     def add_app(self, a):
         """An imported app is pretended to be running on the old servers."""
         with self.lock:
@@ -99,14 +101,21 @@ class SimRunner:
             self.save(s)
 
     # commands ------------------------------------------------------------
-    def run(self, cmd, stdin=None):
-        time.sleep(self.delay * {"install": 12, "plugin": 5, "stop_app": 4, "start_app": 4}.get(cmd.kind, 1))
+    def run(self, cmd, stdin=None, progress=None):
+        turns = {"install": 12, "unzip": 4, "plugin": 5, "stop_app": 4, "start_app": 4}.get(cmd.kind, 1)
+        # No two servers are equally fast.
+        slow = 1 + (sum(map(ord, cmd.host)) % 5) / 8 if cmd.long else 1
+        for n in range(turns):
+            if progress and cmd.kind in ("install", "plugin"):
+                progress(f"Simulated installer: {100 * n // turns}% complete")
+            time.sleep(self.delay * slow)
         with self.lock:
             s = self.load()
             fault = self.store.settings().get("sim_fault")
             if fault and fault["kind"] == cmd.kind and fault.get("name") in (
                     None, "", cmd.host, cmd.args.get("app"), cmd.args.get("domain")):
                 self.store.set_settings(sim_fault=None)
+                self._halfway(s, cmd)
                 return Result(1, "", "Simulated failure, requested on the Settings page.")
             h = s["hosts"].get(cmd.host)
             if h is None:
@@ -114,6 +123,15 @@ class SimRunner:
             r = getattr(self, "do_" + cmd.kind)(s, h, cmd, cmd.args, stdin)
             self.save(s)
             return r
+
+    def _halfway(self, s, cmd):
+        """A failure in the middle leaves something behind, as it does on a real server."""
+        h = s["hosts"].get(cmd.host)
+        if h and cmd.kind == "install":
+            h["installed"].append(short(cmd.args["version"]))
+        elif h and cmd.kind == "restore_structure" and (net := self._net(s, h)) is not None:
+            net.setdefault(cmd.args["domain"], {"spaces": {}, "apps": {}})
+        self.save(s)
 
     def _net(self, s, h):
         return s["nets"].setdefault(h["net"], {}) if h["net"] and h["agent"] else None
@@ -128,8 +146,26 @@ class SimRunner:
     def do_facts(self, s, h, c, a, i):
         return Result(0, f"os=rhel\nos_version={h['os']}\nmem_mb=15890\ndisk_mb=48211\n")
 
+    def do_space(self, s, h, c, a, i):
+        return Result(0, "need_mb=120\nfree_mb=48211\n")
+
     def do_installed(self, s, h, c, a, i):
-        return Result(0, "INSTALLED\n" if short(a["version"]) in h["installed"] else "MISSING\n")
+        return Result(0, ("INSTALLED\n" if short(a["version"]) in h["installed"] else "MISSING\n")
+                      + ("UNFINISHED\n" if a.get("started") in h["files"] else ""))
+
+    def do_note_start(self, s, h, c, a, i):
+        h["files"][a["path"]] = "started"
+        return Result(0)
+
+    def do_note_end(self, s, h, c, a, i):
+        h["files"].pop(a["path"], None)
+        return Result(0)
+
+    def do_job_state(self, s, h, c, a, i):
+        return Result(0, "none\n")
+
+    def do_set_aside(self, s, h, c, a, i):
+        return Result(0)
 
     def do_show_agents(self, s, h, c, a, i):
         if not h["agent"]:
@@ -184,6 +220,12 @@ class SimRunner:
         h["installed"].append(short(a["version"]))
         return Result(0, "Installation complete.\n")
 
+    def do_read_silent(self, s, h, c, a, i):
+        return Result(0, SILENT)
+
+    def do_read_agent(self, s, h, c, a, i):
+        return Result(0, AGENT)
+
     def do_db_reach(self, s, h, c, a, i):
         return Result(0, "OPEN\n")
 
@@ -196,7 +238,7 @@ class SimRunner:
     def do_missing(self, s, h, c, a, i):
         return Result(0)
 
-    do_pack_tra = do_pack_settings = do_unpack_settings = do_ems_driver = do_shared_jars = do_agent_file = do_missing
+    do_pack_tra = do_pack_settings = do_unpack_settings = do_ems_driver = do_shared_jars = do_agent_file = do_agent_user = do_unzip = do_missing
 
     def do_merge_tra(self, s, h, c, a, i):
         return Result(0, "bwappnode.tra KEPT java.heap.size.max\nbwappnode.tra CHECK java.extended.properties\n")

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from bwupgrade.api import create_app
+from bwupgrade.runners import Result
 from bwupgrade.server_upgrade import PHASES
 from bwupgrade.commands import Side, app_state, mask, structure_only
 from conftest import Tool
@@ -30,7 +31,7 @@ def test_one_run_goes_through_every_stage_in_order(tool):
     tool.env_up("DEV"); tool.sign("DEV")
     r = tool.env_up("QA")
     phases = list(dict.fromkeys(x["phase"] for x in r["steps"]))
-    assert phases == PHASES and len(r["steps"]) == 4 * 14 + 5 + 1
+    assert phases == PHASES and len(r["steps"]) == 4 * 14 + 6 + 1
     ends = [[x for x in r["steps"] if x["phase"] == p] for p in PHASES]
     assert all(max(x["ended"] for x in a) <= min(x["started"] for x in b) for a, b in zip(ends, ends[1:]))
     assert "already upgraded" in tool.start("upgrade", "QA", ok=False)
@@ -75,6 +76,11 @@ def test_installation_files(tool):
                          "write its bwagent file and join the new network", "install the Oracle driver",
                          "install the EMS driver", "start the new agent"]
     assert put().status_code == 409
+
+
+def test_apps_tab_knows_the_appnodes_of_each_appspace(tool):
+    d = next(x for x in tool.state()["domains"] if x["env"] == "QA")
+    assert d["appnodes"]["MerchSpace"] == [f"MerchSpace-node{n}" for n in range(1, 5)]
 
 
 def test_app_limited_to_appnodes():
@@ -148,7 +154,7 @@ def test_app_that_cannot_be_put_back_is_flagged(tool, monkeypatch):
     w = ready(tool)
     real = tool.sim.run
 
-    def broken(cmd, stdin=None):
+    def broken(cmd, stdin=None, **kw):
         if cmd.kind == "start_app":
             from bwupgrade.runners import Result
             return Result(1, "", "refused")
@@ -167,7 +173,7 @@ def test_old_app_is_not_started_while_new_one_may_run(tool, monkeypatch):
     tool.start("cutover", w["id"], early=True)
     real = tool.sim.run
 
-    def stuck(cmd, stdin=None):
+    def stuck(cmd, stdin=None, **kw):
         if cmd.kind == "stop_app":
             from bwupgrade.runners import Result
             return Result(0)            # says yes but does nothing
@@ -187,12 +193,83 @@ def test_resume_continues_from_the_failed_step(tool):
     assert again["id"] == r["id"] and again["status"] == "done" and again["steps"][0]["ended"] == first
 
 
+def key(r, word):
+    return next(s for s in r["steps"] if s["key"].endswith(word))
+
+
+def commands(step):
+    return " ".join(c["command"] for c in step["log"] if "command" in c)
+
+
+def test_half_finished_installer_is_not_taken_for_a_finished_one(tool):
+    tool.env_up("DEV"); tool.sign("DEV")
+    tool.fault("install", "bwnew-qa-02")
+    r = tool.start("upgrade", "QA")
+    bad = next(s for s in r["steps"] if s["status"] == "failed")
+    assert "6.13" in tool.sim.load()["hosts"]["bwnew-qa-02"]["installed"], "bwadmin is there, but the installer failed"
+    p = tool.http.get(f"/api/runs/{r['id']}/resume").json()
+    at = {x["name"]: x["next"]["label"].split(": ")[1] for x in p["lanes"] if x["name"].startswith("QA")}
+    assert at["QA 2"] == "install BusinessWorks 6.13.0" and at["QA 1"] == "bring over the old configuration files"
+    hand = [x["name"] for x in p["lanes"] if x["next"] and x["next"]["by_hand"]]
+    assert hand == ["QA 2"] and p["kept"] + len(p["steps"]) == len(r["steps"]) and not p["changed"]
+    assert tool.store.get("runs", r["id"]) == r, "looking changes nothing"
+    ended = {s["key"]: s["ended"] for s in r["steps"] if s["status"] == "done"}
+    again = tool.start("upgrade", "QA", resume=r["id"])
+    now_ = next(s for s in again["steps"] if s["key"] == bad["key"])
+    assert again["status"] == "done" and "-silent" in commands(now_), "the installer ran again"
+    assert all(s["ended"] == ended[s["key"]] for s in again["steps"] if s["key"] in ended), "finished steps did not run again"
+    assert again["stops"][0]["steps"][0]["error"] == bad["error"] and "resumed by Tester" in tool.http.get(f"/api/runs/{r['id']}/report").text
+
+
+def test_installation_that_a_person_finished_by_hand(tool):
+    tool.fault("install")
+    r = tool.start("upgrade", "DEV")
+    k = key(r, ":install")["key"]
+    assert "by hand" in tool.start("upgrade", "DEV", ok=False, resume=r["id"], by_hand=[key(r, ":configure")["key"]])
+    again = tool.start("upgrade", "DEV", resume=r["id"], by_hand=[k])
+    assert again["status"] == "done" and "-silent" not in commands(key(again, ":install"))
+    assert "Tester finished this" in str(key(again, ":install")["log"])
+
+
+def test_half_built_domain_is_built_again_without_undo(tool):
+    tool.fault("restore_structure")
+    r = tool.start("upgrade", "DEV")
+    d = tool.find("domains", env="DEV")
+    assert tool.sim.load()["nets"]["DEV:new"][d["name"]]["spaces"] == {}
+    again = tool.start("upgrade", "DEV", resume=r["id"])
+    assert again["status"] == "done" and "delete -force domain" in commands(key(again, ":structure"))
+    assert "-silent" not in commands(key(again, ":structure")) and tool.sim.load()["nets"]["DEV:new"][d["name"]]["spaces"]
+
+
+def test_domain_that_someone_else_made_is_never_removed(tool, monkeypatch):
+    real = tool.sim.run
+
+    def other(cmd, stdin=None, **kw):
+        if cmd.kind == "show_domains":
+            return Result(0, f"Name,Status\n{tool.find('domains', env='DEV')['name']},ok\n")
+        assert cmd.kind != "delete_domain"
+        return real(cmd, stdin, **kw)
+    monkeypatch.setattr(tool.sim, "run", other)
+    r = tool.start("upgrade", "DEV")
+    assert "already exists" in key(tool.start("upgrade", "DEV", resume=r["id"]), ":structure")["error"]
+
+
+def test_command_that_went_on_while_the_tool_was_closed_is_followed(tool, monkeypatch):
+    refuse(tool, monkeypatch, backup_domain=Result(124, "", "No answer"))
+    r = tool.start("upgrade", "DEV")
+    monkeypatch.undo()
+    refuse(tool, monkeypatch, job_state=Result(0, "running\n"))
+    again = tool.start("upgrade", "DEV", resume=r["id"])
+    log = key(again, ":backup")["log"]
+    assert key(again, ":backup")["status"] == "done" and "still runs" in str(log) and "mv " not in commands(key(again, ":backup"))
+
+
 def test_undo_failed_domain_then_run_again(tool):
     tool.fault("restore_structure")
     assert tool.start("upgrade", "DEV")["status"] == "failed"
     assert tool.find("servers", env="DEV")["status"] == "ready"
     r = tool.env_up("DEV")
-    assert {x["phase"] for x in r["steps"]} == {"Back up", "Import domains"}, "only the domain is left to do"
+    assert {x["phase"] for x in r["steps"]} == {"Check servers", "Back up", "Import domains"}, "only the domain is left to do"
     d = tool.find("domains", env="DEV")
     assert tool.http.post(f"/api/domains/{d['id']}/undo").status_code == 200
     tool.env_up("DEV")
@@ -311,3 +388,199 @@ def test_example_file_imports_and_its_apps_can_move(tool):
         assert tool.start(kind, w["id"])["status"] == "done"
     steps = next(x for x in tool.state()["runs"] if x["target_id"] == w["id"])["progress"]
     assert [x["label"].split(": ")[1] for x in steps[:3]] == ["check both servers", "stop on the old servers", "start on the new servers"]
+
+
+def refuse(tool, monkeypatch, **answers):
+    """Make some kinds of command give a fixed answer."""
+    real = tool.sim.run
+    monkeypatch.setattr(tool.sim, "run", lambda cmd, stdin=None, **kw: answers.get(cmd.kind) or real(cmd, stdin))
+
+
+def test_app_that_is_down_after_a_failed_move_back_is_flagged(tool, monkeypatch):
+    w = ready(tool)
+    tool.start("cutover", w["id"], early=True)
+    refuse(tool, monkeypatch, start_app=Result(1, "", "refused"))
+    assert tool.start("rollback", w["id"])["status"] == "failed"
+    states = {a["name"]: a["state"] for a in tool.store.all("apps") if a["env"] == "DEV" and a["name"] in APPS}
+    assert sorted(states.values()) == ["attention", "moved", "moved"], "an app that runs nowhere must not look upgraded"
+    monkeypatch.undo()
+    assert tool.start("rollback", w["id"])["status"] == "done"
+
+
+def test_domain_is_built_again_when_the_upgrade_continues_after_an_undo(tool, monkeypatch):
+    refuse(tool, monkeypatch, start_appspace=Result(1, "", "refused"))
+    r = tool.start("upgrade", "DEV")
+    monkeypatch.undo()
+    d = tool.find("domains", env="DEV")
+    assert tool.http.post(f"/api/domains/{d['id']}/undo").status_code == 200
+    assert d["name"] not in tool.sim.load()["nets"]["DEV:new"]
+    assert tool.start("upgrade", "DEV", resume=r["id"])["status"] == "done"
+    assert tool.sim.load()["nets"]["DEV:new"][d["name"]]["spaces"]
+
+
+def test_undo_stops_when_the_apps_cannot_be_read(tool, monkeypatch):
+    tool.env_up("DEV")
+    d = tool.find("domains", env="DEV")
+    refuse(tool, monkeypatch, show_apps=Result(1, "", "timeout"))
+    assert "could not be read" in tool.http.post(f"/api/domains/{d['id']}/undo").json()["error"]
+    assert d["name"] in tool.sim.load()["nets"]["DEV:new"]
+
+
+def test_continue_after_the_files_were_changed(tool):
+    tool.fault("start_agent")
+    r = tool.start("upgrade", "DEV")
+    kit = tool.state()["settings"]["installs"]["DEV"]
+    kit["plugins"].append({"name": "Hotfix", "folder": "/opt/hf", "response": "/opt/hf/x.silent"})
+    assert tool.http.put("/api/envs/DEV/install", json=kit).status_code == 200
+    again = tool.start("upgrade", "DEV", resume=r["id"])
+    assert again["status"] == "done" and again["id"] != r["id"]
+    ended = lambda run, word: next(s["ended"] for s in run["steps"] if s["label"].endswith(word))  # noqa: E731
+    log = lambda run, word: next(s["log"] for s in run["steps"] if s["label"].endswith(word))  # noqa: E731
+    assert ended(again, "install BusinessWorks 6.13.0") == ended(r, "install BusinessWorks 6.13.0"), "finished work is kept"
+    assert log(again, "install Hotfix")
+
+
+def test_changed_oracle_details_are_used_when_the_upgrade_continues(tool):
+    tool.fault("start_agent")
+    r = tool.start("upgrade", "DEV")
+    db = tool.state()["settings"]["databases"]["DEV"]
+    assert tool.http.put("/api/envs/DEV/database", json={**db, "user": "OTHER"}).status_code == 200
+    todo = {s["key"].split(":")[-1] for s in tool.store.get("runs", r["id"])["steps"] if s["status"] == "pending"}
+    assert {"database", "configure", "driver"} <= todo and "install" not in todo
+    assert tool.start("upgrade", "DEV", resume=r["id"])["status"] == "done"
+
+
+def test_check_changes_nothing_and_does_not_block_the_upgrade(tool):
+    before = tool.sim.load()
+    r = tool.start("check", "QA")                      # allowed before DEV is signed off
+    assert r["status"] == "done" and {s["phase"] for s in r["steps"]} == {"Check servers", "Oracle database"}
+    assert not any(c.get("writes") for s in r["steps"] for c in s["log"]) and tool.sim.load() == before
+    assert all(s["status"] == "not started" for s in tool.store.all("servers"))
+    tool.fault("start_agent")
+    failed = tool.start("upgrade", "DEV")
+    tool.start("check", "DEV")
+    assert tool.start("upgrade", "DEV", resume=failed["id"])["status"] == "done"
+
+
+def test_no_room_for_the_backup(tool, monkeypatch):
+    refuse(tool, monkeypatch, space=Result(0, "need_mb=900\nfree_mb=1500\n"))
+    r = tool.start("upgrade", "DEV")
+    assert "needs about 1800 MB" in next(s["error"] for s in r["steps"] if s["error"])
+    assert not any(s["status"] == "done" for s in r["steps"] if s["phase"] == "Back up")
+
+
+def test_every_appspace_starts_even_when_no_app_is_listed(tool):
+    for x in tool.store.all("waves"):
+        tool.store.delete("waves", x["id"])
+    ids = [a["id"] for a in tool.store.all("apps") if a["env"] == "DEV"]
+    assert tool.http.post("/api/apps/remove", json={"ids": ids}).json()["removed"] == len(ids)
+    tool.env_up("DEV")
+    assert all(s["running"] for s in next(iter(tool.sim.load()["nets"]["DEV:new"].values()))["spaces"].values())
+
+
+def test_take_things_off_the_list(tool):
+    d, w = tool.find("domains", env="DEV"), tool.find("waves", team="Merch")
+    a = w["app_ids"][0]
+    assert "part of" in tool.http.post("/api/apps/remove", json={"ids": [a]}).json()["error"]
+    assert tool.http.delete(f"/api/domains/{d['id']}").status_code == 409
+    w = ready(tool)
+    tool.start("cutover", w["id"], early=True)
+    assert tool.http.delete(f"/api/waves/{w['id']}").status_code == 409
+    tool.start("rollback", w["id"])
+    assert tool.http.delete(f"/api/waves/{w['id']}").status_code == 200, "a move that went back can be planned anew"
+    qa = tool.find("domains", env="QA")
+    assert tool.http.delete(f"/api/domains/{qa['id']}").status_code == 200
+    assert not [x for x in tool.store.all("apps") if x["domain_id"] == qa["id"]]
+
+
+def test_take_back_a_sign_off(tool):
+    tool.env_up("DEV"); tool.sign("DEV")
+    assert tool.http.delete("/api/envs/DEV/sign-off").status_code == 200
+    assert "Sign off DEV" in tool.start("upgrade", "QA", ok=False)
+    tool.sign("DEV"); tool.env_up("QA")
+    assert tool.http.delete("/api/envs/DEV/sign-off").status_code == 409
+
+
+def test_run_report_and_masking(tool):
+    r = tool.env_up("DEV")
+    text = tool.http.get(f"/api/runs/{r['id']}/report").text
+    assert "install BusinessWorks 6.13.0: done" in text and "[bwnew-dev-01]" in text and "no real server" in text
+    assert "hunter2" not in mask('{"dbpassword" : "hunter2"}') + mask("dbpassword: hunter2")
+    assert mask('sed dbpassword"?[[:space:]]*:x') == 'sed dbpassword"?[[:space:]]*:x', "a command stays readable"
+
+
+def test_all_ten_servers_run_at_the_same_time(tool, monkeypatch):
+    """One start covers every server. The slowest moment has all of them installing at once, and one agent goes first."""
+    import threading
+    import time
+    for env in ("DEV", "QA", "Pre-prod"):
+        tool.store.set_settings(signed_off={**tool.store.settings()["signed_off"], env: {"by": "T", "at": "2026-01-01T00:00:00+00:00"}})
+    tool.store.set_settings(prod_clearance="Case 1")
+    real, lock, busy, most, order = tool.engine.runner.run, threading.Lock(), {}, {}, []
+
+    def run(cmd, stdin=None, **kw):
+        with lock:
+            busy[cmd.kind] = busy.get(cmd.kind, 0) + 1
+            most[cmd.kind] = max(most.get(cmd.kind, 0), busy[cmd.kind])
+            order.append((cmd.kind, busy[cmd.kind]))
+        if cmd.kind in ("install", "start_agent"):
+            time.sleep(.3)
+            if "progress" in kw:
+                kw["progress"]("Unpacking\nInstalling 40%\n")
+                state = tool.http.get("/api/state").json()["runs"][0]
+                assert any(s.get("tail") for s in state["progress"] if s["status"] == "running")
+        try:
+            return real(cmd, stdin, **kw)
+        finally:
+            with lock:
+                busy[cmd.kind] -= 1
+    monkeypatch.setattr(tool.engine.runner, "run", run)
+    r = tool.start("upgrade", "Prod", confirm="Prod")
+    assert r["status"] == "done", r.get("error")
+    assert most["install"] == 10
+    agents = [n for k, n in order if k == "start_agent"]
+    assert len(agents) == 10 and agents[1] == 1 and max(agents) > 3, "the second starts only after the first is done"
+
+
+def test_console_shows_every_command_with_its_script_and_output(tool):
+    tool.http.put("/api/envs/DEV/agent", json={"ems_url": "tcp://ems:7222", "ems_user": "bw", "ems_password": "Sesame&1", "oracle_password": "0pen'Sesame"})
+    real = tool.sim.run
+
+    def run(cmd, stdin=None, progress=None):
+        r = real(cmd, stdin, progress)
+        if cmd.kind == "installed" and progress:
+            progress("half")
+            live = tool.http.get("/api/console").json()["entries"]
+            assert any(e["state"] == "running" and e["out"] == "half" for e in live), "the output is there before the command ends"
+            r.out += "Sesame&1 Sesame&amp;1 0pen'Sesame password=abc\n"
+        return r
+    tool.sim.run = run
+    tool.env_up("DEV")
+    tool.sim.run = real
+    d = tool.http.get("/api/console").json()
+    e = d["entries"]
+    step = next(x for x in e if x["kind"] == "step" and "install BusinessWorks" in x["text"])
+    assert (step["script"], step["function"], step["env"], step["by"]) == ("backend/bwupgrade/server_upgrade.py", "install", "DEV", "Tester"), step
+    ran = next(x for x in e if x["kind"] == "command" and "bwadmin" in x["text"] and x["out"])
+    assert ran["host"] and ran["code"] == 0 and ran["ended"] and ran["step"]
+    assert {x["state"] for x in e} == {"done", "no"}, "a question may be answered with no"
+    assert not tool.http.get(f"/api/console?after={d['rev']}").json()["entries"]
+    text = tool.http.get("/api/console-text?env=DEV").text
+    kept = text + (tool.sim.path.parent / "console.jsonl").read_text() + str(tool.store.all("runs"))
+    assert "Sesame" not in kept and "password=abc" not in kept and "****" in text and "install()" in text
+    host = tool.find("servers", env="DEV")["old_host"]
+    assert host in (one := tool.http.get(f"/api/console-text?hosts={host}").text) and len(one) < len(text) and "=== Step" in one
+    assert not tool.http.get("/api/console-text?env=QA").text.strip()
+
+
+def test_console_covers_work_outside_a_run_and_survives_a_restart(tool, tmp_path):
+    d = tool.find("domains", env="DEV")
+    tool.http.post(f"/api/domains/{d['id']}/scan")
+    rows = tool.http.post("/api/envs/QA/ssh/test").json()
+    tool.http.post("/api/storage/check", json={"kind": "local"})
+    e = tool.http.get("/api/console").json()["entries"]
+    titles = [x["title"] for x in e]
+    assert titles.count(f"Read apps from {d['name']}") == 2 and titles.count("Test the connections to the QA servers") == len(rows) == 8
+    assert e[-1]["kind"] == "python" and e[-1]["function"] == "check_storage"
+    from conftest import new_tool
+    assert [x["title"] for x in new_tool(tmp_path).http.get("/api/console").json()["entries"]] == titles

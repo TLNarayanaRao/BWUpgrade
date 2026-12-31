@@ -7,7 +7,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-KINDS = ("servers", "domains", "apps", "waves", "runs")
+KINDS = ("servers", "domains", "apps", "waves", "runs",
+         "requirements", "cases", "cycles", "testruns", "defects", "files", "testapps")      # the Testing screen
 
 DEFAULT_SETTINGS = {
     "mode": "simulation",        # simulation | live
@@ -16,7 +17,7 @@ DEFAULT_SETTINGS = {
     "prod_clearance": "",        # reference to TIBCO's written confirmation
     "signed_off": {},            # env -> {"by":, "at":}
     "databases": {},             # env -> the Oracle details for the new agent network
-    "installs": {},              # env -> plugins, drivers and jars, as in the 6.10 scripts
+    "installs": {}, "agents": {}, "ssh": {},              # env -> plugins, drivers and jars, as in the 6.10 scripts
     "sim_fault": None,           # simulation only: {"kind":, "name":}
 }
 

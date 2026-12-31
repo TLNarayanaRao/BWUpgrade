@@ -34,8 +34,9 @@ export const forInput = (iso) => {
 }
 
 /** How long a run took, or has taken so far. */
-export const clock = (run) => {
-  const s = Math.max(0, Math.round(((run.ended ? new Date(run.ended) : new Date()) - new Date(run.created)) / 1000))
+export const clock = (run) => spent(run.created, run.ended)
+export const spent = (from, to) => {
+  const s = Math.max(0, Math.round(((to ? new Date(to) : new Date()) - new Date(from)) / 1000))
   const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60
   return h ? `${h} h ${m} min` : m ? `${m} min ${s % 60} s` : `${s} s`
 }

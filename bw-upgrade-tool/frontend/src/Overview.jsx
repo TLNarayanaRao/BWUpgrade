@@ -1,5 +1,5 @@
 import { when } from './api.js'
-import { useNextStep } from './actions.jsx'
+import { useActions, useNextStep } from './actions.jsx'
 import { Icon } from './icons.jsx'
 import { Status, useTool } from './parts.jsx'
 
@@ -46,6 +46,7 @@ export function Scene({ env }) {
 export default function Overview({ env }) {
   const { envs, go, settings, ...all } = useTool()
   const next = useNextStep(env)
+  const { reopen } = useActions()
   const here = (list) => list.filter((x) => x.env === env)
   const e = envs.find((x) => x.name === env)
   const servers = here(all.servers), domains = here(all.domains), apps = here(all.apps)
@@ -66,6 +67,7 @@ export default function Overview({ env }) {
     <ol className="journey" aria-label={`Steps for ${env}`}>{steps.map(([t, icon, done, note], i) =>
       <li key={t} className={done ? 'done' : i === now ? 'now' : ''} aria-current={i === now ? 'step' : undefined}>
         <span className="stone"><Icon name={done ? 'check' : icon} size={22} /></span><b>{t}</b><small>{note}</small></li>)}</ol>
+    {e.signed_off && !(all.servers.some((s) => s.env === envs[envs.indexOf(e) + 1]?.name && s.status !== 'not started') || envs[envs.indexOf(e) + 1]?.signed_off) && <p className="seen"><span>Need to add a server or change something in {env}?</span><button className="ghost" onClick={() => reopen(env)}>Take back the sign-off</button></p>}
     <div className="split">
       <section className="card"><h2>Apps upgraded</h2>{apps.length > 0 && <Donut apps={apps} />}
         {!teams.length && <p>No apps are listed yet. Read them from the domain on the Servers tab.</p>}

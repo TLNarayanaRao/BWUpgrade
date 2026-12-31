@@ -17,7 +17,19 @@ def sample_install(env):
             "plugins": [{"name": n, "folder": f"{FILES}/{d}", "response": f"{FILES}/{d}/{r}"} for n, d, r in (
                 ("Google Cloud Pub/Sub plug-in", "gcp", "SilentFile.silent"), ("AMQP plug-in", "amqp", "SilentFile.silent"),
                 ("SAP plug-in", "sap", "SapSilentFile.silent"))],
-            "ems_dir": f"{FILES}/dependencies/JMS", "jars_dir": f"{FILES}/Customjars"}
+            "ems_dir": f"{FILES}/dependencies/JMS", "jars_dir": f"{FILES}/Customjars", "accept_license": True}
+
+
+def complete_sample(store, vault):
+    """The sign-in and agent settings of the simulation. Records from an earlier release do not have them."""
+    s = store.settings()
+    ssh = {"user": "svc-bwupgrade", "port": 22, "method": "password", "key_file": "", "run_as": "tibco"}
+    store.set_settings(ssh={**{e: ssh for e in COUNTS}, **s["ssh"]}, agents={**{
+        e: {"ems_url": f"tcp://ems-{e.lower().replace('-', '')}:7222", "ems_user": "bwagent"} for e in COUNTS}, **s["agents"]})
+    there = vault.names()
+    for name in (f"{kind}:{e}" for kind in ("ssh", "oracle", "ems", "activation") for e in COUNTS):
+        if name not in there:
+            vault.set(name, "simulated")
 
 
 def sample_database(env):
@@ -40,8 +52,8 @@ def seed(store):
                 "old_home": "/opt/tibco/esb", "new_home": "/opt/tibco/esb",
                 "old_agent": f"{tag}-old-{n:02}", "new_agent": f"{tag}-new-{n:02}",
                 "backup_dir": "/opt/tibco/tmp/BackupDomain", "installer_dir": f"{FILES}/bw",
-                "response_file": f"{FILES}/bw/SilentFile.silent",
-                "agent_config": f"{FILES}/bwagentfile/bwagent_db.json"})
+                "response_file": "",
+                "agent_config": ""})
             first = first or sv
         dom = store.put("domains", {"name": f"Retail-{tag.upper()}", "env": env, "lead_id": first["id"],
                                     "status": "not started"})
